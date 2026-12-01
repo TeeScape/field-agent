@@ -388,13 +388,56 @@ def _reject_constant(name):
     raise ValueError("non-finite number %r in the event stream" % name)
 
 
+def _describe(item, running):
+    """One short line for what an item of work is.
+
+    codex wraps every command in the user's login shell, so the raw string is
+    `/bin/zsh -lc 'cat x.py'` - two thirds of the width spent saying "a
+    command". Unwrap it to what was actually run.
+    """
+    kind = item.get("type") or "work"
+    text = ""
+    if kind == "command_execution":
+        text = str(item.get("command") or "")
+        m = re.match(r"^\S*(?:sh|zsh|bash)\s+-[a-z]*c\s+(.*)$", text)
+        if m:
+            text = m.group(1).strip()
+            if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
+                text = text[1:-1]
+    elif kind in ("agent_message", "reasoning", "assistant_message"):
+        raw = item.get("text") or item.get("content") or ""
+        for line in str(raw).splitlines():
+            if line.strip():
+                text = line.strip()
+                break
+    elif kind == "file_change":
+        changes = item.get("changes")
+        if isinstance(changes, list):
+            text = ", ".join(str(c.get("path", "")) for c in changes if isinstance(c, dict))
+        text = text or str(item.get("path") or "")
+    elif kind == "mcp_tool_call":
+        text = "%s %s" % (item.get("server") or "", item.get("tool") or "")
+    elif kind == "web_search":
+        text = str(item.get("query") or "")
+    status = item.get("status")
+    if running and status in (None, "in_progress"):
+        kind = kind + "..."
+    return {"kind": kind, "text": " ".join(text.split())[:300]}
+
+
 def read_events(path):
     """thread_id and token usage, from the JSONL event stream.
 
     A partially written last line is expected while an agent is mid-turn and
     is skipped rather than raised on.
     """
-    out = {"thread_id": None, "tokens": None, "turns": 0, "error": None}
+    out = {"thread_id": None, "tokens": None, "turns": 0, "error": None,
+           # What the agent is doing right now, for anything watching it live.
+           # codex reports its own work as items in this stream and nowhere
+           # else: a shell command it ran, a message it wrote, a file it
+           # changed. The last one is the honest answer to "what is it doing",
+           # and it is free - this function already reads every line.
+           "activity": None}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -428,6 +471,10 @@ def read_events(path):
                         except Exception:
                             pass
                         out["error"] = str(msg)[:600]
+                elif kind in ("item.started", "item.completed"):
+                    item = ev.get("item")
+                    if isinstance(item, dict):
+                        out["activity"] = _describe(item, kind == "item.started")
                 elif kind == "turn.completed":
                     out["turns"] += 1
                     if isinstance(ev.get("usage"), dict):
@@ -599,6 +646,11 @@ def read_agent(job_dir):
         "tokens": ev["tokens"],
         "report": parsed,
         "report_parse_error": parse_error,
+        # Recorded by whoever launched it, because the model is not in the
+        # event stream: codex's thread.started carries a thread id and nothing
+        # else. None means codex's own default was used.
+        "model": meta.get("model"),
+        "activity": ev["activity"],
         "report_truncated": truncated,
         "report_path": os.path.join(job_dir, "final.txt") if report is not None else None,
         "start_error": meta.get("start_error"),

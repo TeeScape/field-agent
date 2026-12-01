@@ -364,6 +364,13 @@ def cmd_follow_up(fa, args):
     return 0
 
 
+def cmd_ui(fa, args):
+    """The live screen. Its own module, because it is the one part of this
+    that owns the terminal, and the rest has to stay pipe-safe."""
+    import ui
+    return ui.start(fa, args.run, seconds=args.seconds)
+
+
 def cmd_runs(fa, args):
     positive(args.limit, "--limit")
     try:
@@ -591,6 +598,12 @@ def build_parser(version="?"):
     g.add_argument("name")
     g.add_argument("--run")
     g.set_defaults(fn=cmd_report)
+
+    u = sub.add_parser("ui", help="the live screen: who is out, on what, doing what")
+    u.add_argument("run", nargs="?", help="default: the most recent run")
+    u.add_argument("--seconds", type=int, metavar="N",
+                   help="leave on its own after N seconds (for scripts and tests)")
+    u.set_defaults(fn=cmd_ui)
 
     k = sub.add_parser("stop", help="signal the agents of a run that are still running")
     k.add_argument("run", nargs="?")

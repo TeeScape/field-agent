@@ -1395,6 +1395,270 @@ has "and warns that resume has no sandbox" "$out" "no sandbox flag"
 r=$(cli collect "$RID" --json 2>/dev/null)
 jhas "the resumed turn joins the run"  "$r" "any(x['name']=='a+2' for x in d['agents'])"
 
+# The live screen. Everything on it is a pure function of what is on disk, so
+# most of this needs no terminal at all - and the part that does gets a real
+# pty, because "it needs a terminal" is a claim worth testing.
+echo "the live screen, as data"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+spec = importlib.util.spec_from_file_location("ui", os.path.join(os.environ["ROOT"], "mcp", "ui.py"))
+ui = importlib.util.module_from_spec(spec); spec.loader.exec_module(ui)
+
+now = 1000000.0
+agents = [
+    {"name": "one", "state": "running", "model": None, "started_at": now - 7,
+     "tokens": {"input_tokens": 45759, "output_tokens": 95},
+     "activity": {"kind": "command_execution...", "text": "cat mcp/runner.py"}},
+    {"name": "two", "state": "running", "model": "gpt-6.2-astra", "started_at": now - 2,
+     "tokens": None, "activity": {"kind": "reasoning", "text": "thinking it over"}},
+    {"name": "three", "state": "queued", "model": None, "tokens": None, "activity": None},
+    {"name": "four", "state": "failed", "model": None, "tokens": None, "duration_s": 4.0,
+     "error": "the model is not supported on this plan", "activity": None},
+]
+out = {}
+lines = ui.layout(24, 100, "20261202-000000-abcdef", agents, ["a log line"], "typed", None, "9.9.9", now)
+out["rows"] = len(lines)
+out["widest"] = max(len(l) for l in lines)
+out["head_has_run"] = "20261202-000000-abcdef" in lines[0]
+out["head_has_version"] = "9.9.9" in lines[0]
+out["counts_line"] = lines[1]
+out["header_row"] = lines[3]
+out["one_row"] = [l for l in lines if l.startswith("one ")][0]
+out["two_row"] = [l for l in lines if l.startswith("two ")][0]
+out["three_row"] = [l for l in lines if l.startswith("three ")][0]
+out["four_row"] = [l for l in lines if l.startswith("four ")][0]
+out["last"] = lines[-1]
+out["one_row_per_agent"] = len([l for l in lines if l.startswith(("one ", "two ", "three ", "four "))])
+# a pending confirmation replaces the prompt line, so it cannot be missed
+conf = ui.layout(24, 100, "r", agents, [], "", {"question": "send one? it spends"}, "9.9.9", now)
+out["confirm_last"] = conf[-1]
+# narrow: the model column goes, the rows still do not wrap
+narrow = ui.layout(24, 52, "r", agents, [], "", None, "9.9.9", now)
+out["narrow_widest"] = max(len(l) for l in narrow)
+out["narrow_has_model"] = "MODEL" in "\n".join(narrow)
+out["narrow_rows"] = len([l for l in narrow if l.startswith(("one ", "two ", "three ", "four "))])
+# the command line is unwrapped from the login shell codex wraps it in
+spec2 = importlib.util.spec_from_file_location("runner", os.path.join(os.environ["ROOT"], "mcp", "runner.py"))
+runner = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(runner)
+out["unwrapped"] = runner._describe(
+    {"type": "command_execution", "command": "/bin/zsh -lc 'grep -rn foo src/'",
+     "status": "in_progress"}, True)
+out["message_first_line"] = runner._describe(
+    {"type": "agent_message", "text": "\n\nthe answer\nmore\n"}, False)
+out["tokens_short"] = ui.human_tokens({"input_tokens": 45759, "output_tokens": 95})
+out["tokens_none"] = ui.human_tokens(None)
+out["fit_control"] = ui.fit("a\tb\x07c", 10)
+out["fit_cut"] = ui.fit("abcdefghij", 5)
+cmds = {}
+for line in ("help", "/help", "h", "q", "collect", "r", "runs",
+             "send a read src/ and report", "followup a now what",
+             "follow-up a now what", "model gpt-6-astra", "model default",
+             "use 20261202-000000-abcdef", "stop", "stop one", "report one", ""):
+    try:
+        cmds[line] = list(ui.parse_command(line))
+    except ValueError as exc:
+        cmds[line] = ["ERROR", str(exc)]
+for line in ("send", "send onlyname", "report", "use", "model", "frobnicate"):
+    try:
+        cmds[line] = list(ui.parse_command(line))
+    except ValueError as exc:
+        cmds[line] = ["ERROR", str(exc)]
+out["cmds"] = cmds
+print(json.dumps(out))
+EOF
+)
+jhas "the screen is exactly as tall as the terminal" "$r" "d['rows']==24"
+jhas "and never one column wider"                    "$r" "d['widest']<=100"
+jhas "the run id is in the header"                   "$r" "d['head_has_run'] is True"
+jhas "and so is the version"                         "$r" "d['head_has_version'] is True"
+jhas "the tally counts every state"                  "$r" "'1 failed' in d['counts_line'] and '2 running' in d['counts_line']"
+jhas "the columns are named"                         "$r" "'DOING' in d['header_row'] and 'MODEL' in d['header_row']"
+jhas "one line per agent, never wrapped"             "$r" "d['one_row_per_agent']==4"
+jhas "a running agent shows the command it is in"    "$r" "'$ cat mcp/runner.py' in d['one_row']"
+jhas "an agent on its own model says which"          "$r" "'gpt-6.2-astra' in d['two_row']"
+jhas "and one on no model says default"              "$r" "'default' in d['one_row']"
+jhas "tokens are shortened, not spelled out"         "$r" "'45.8k/95' in d['one_row']"
+jhas "a queued agent says what it waits for"         "$r" "'free slot' in d['three_row']"
+jhas "a failed one says why, on its row"             "$r" "'not supported' in d['four_row']"
+jhas "the typed line is the last thing on screen"    "$r" "d['last']=='> typed'"
+jhas "a confirmation takes that line over"           "$r" "'[y/N]' in d['confirm_last']"
+jhas "a narrow terminal drops the model column"      "$r" "d['narrow_has_model'] is False"
+jhas "and still does not wrap"                       "$r" "d['narrow_widest']<=52"
+jhas "nor lose an agent"                             "$r" "d['narrow_rows']==4"
+jhas "the login shell is unwrapped from a command"   "$r" "d['unwrapped']['text']=='grep -rn foo src/'"
+jhas "and a running command says it is running"      "$r" "d['unwrapped']['kind'].endswith('...')"
+jhas "a message shows its first real line"           "$r" "d['message_first_line']['text']=='the answer'"
+jhas "no tokens reads as no tokens"                  "$r" "d['tokens_none']=='-/-'"
+jhas "a tab cannot break a row"                      "$r" "'\t' not in d['fit_control'] and '\x07' not in d['fit_control']"
+jhas "a cut line says it was cut"                    "$r" "d['fit_cut']=='abcd~'"
+
+jhas "help is a command"                  "$r" "d['cmds']['help']==['help',{}]"
+jhas "with a slash in front too"          "$r" "d['cmds']['/help']==['help',{}]"
+jhas "and the short forms"                "$r" "d['cmds']['h']==['help',{}] and d['cmds']['q']==['quit',{}]"
+jhas "collect has a one-letter form"      "$r" "d['cmds']['r']==['collect',{}]"
+jhas "send keeps the prompt verbatim"     "$r" "d['cmds']['send a read src/ and report'][1]['prompt']=='read src/ and report'"
+jhas "and takes the first word as a name" "$r" "d['cmds']['send a read src/ and report'][1]['name']=='a'"
+jhas "follow-up is spelled either way"    "$r" "d['cmds']['followup a now what']==d['cmds']['follow-up a now what']"
+jhas "model takes a name"                 "$r" "d['cmds']['model gpt-6-astra'][1]['model']=='gpt-6-astra'"
+jhas "and the word default means none"    "$r" "d['cmds']['model default'][1]['model'] is None"
+jhas "stop with no name means all of them" "$r" "d['cmds']['stop'][1]['name'] is None"
+jhas "an empty line is not a command"     "$r" "d['cmds']['']==[None,{}]"
+jhas "send without a prompt is refused"   "$r" "d['cmds']['send onlyname'][0]=='ERROR'"
+jhas "and says how to write it"           "$r" "'needs a name and then the prompt' in d['cmds']['send onlyname'][1]"
+jhas "send with nothing at all too"       "$r" "d['cmds']['send'][0]=='ERROR'"
+jhas "report needs a name"                "$r" "d['cmds']['report'][0]=='ERROR'"
+jhas "use needs a run id"                 "$r" "d['cmds']['use'][0]=='ERROR'"
+jhas "a verb that does not exist is said so" "$r" "d['cmds']['frobnicate'][0]=='ERROR' and 'frobnicate' in d['cmds']['frobnicate'][1]"
+
+echo "the live screen, driven"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$WORK/uihome" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import importlib.util, io, json, os, sys, time
+root = os.environ["ROOT"]
+sys.path.insert(0, os.path.join(root, "mcp"))
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+ui = load("ui", os.path.join(root, "mcp", "ui.py"))
+fa = load("fa", os.path.join(root, "mcp", "field-agent-server.py"))
+
+class FD(object):
+    def __init__(self, fd): self._fd = fd
+    def fileno(self): return self._fd
+
+def drive(keys, screen=None, seconds=2.0):
+    r, w = os.pipe()
+    os.write(w, keys)
+    s = screen or ui.Screen(fa, None, out=io.StringIO(), inp=FD(r))
+    s.inp = FD(r)
+    rc = s.loop(deadline=time.time() + seconds)
+    os.close(w); os.close(r)
+    return s, rc
+
+out = {}
+s, rc = drive(b"help\r")
+out["help_lines"] = len([l for l in s.log if "start one agent" in l])
+s, rc = drive(b"frobnicate\r")
+out["unknown_said"] = any("frobnicate" in l for l in s.log)
+s, rc = drive(b"model gpt-6.2-astra\r")
+out["model_set"] = s.model
+
+# A send is a confirmation, not an action: nothing may be spent on one keypress.
+s, _ = drive(b"send alpha look at it\r", seconds=1.0)
+out["asks_first"] = bool(s.confirm)
+out["asks_about_spending"] = "allowance" in (s.confirm or {}).get("question", "")
+out["nothing_started_yet"] = s.run_id is None
+# ...and "n" cancels it.
+s, _ = drive(b"n\r", screen=s, seconds=1.0)
+out["cancelled"] = any("not sent" in l for l in s.log) and s.run_id is None
+
+# ...while y goes through, against the fake codex. The model is chosen on the
+# SAME screen that sends, because asserting it on a fresh one proves nothing:
+# the first version of this assertion read None and was happy.
+s, _ = drive(b"model gpt-6.2-astra\rsend beta look at it\r", seconds=1.5)
+s, _ = drive(b"y\r", screen=s, seconds=3.0)
+out["sent"] = any("sent beta" in l for l in s.log)
+out["has_run"] = bool(s.run_id)
+out["agent_names"] = sorted(a["name"] for a in s.agents)
+out["model_went_with_it"] = None
+try:
+    run = fa.load_run(s.run_id)
+    meta = json.load(open(os.path.join(fa.job_dir_of(run, "beta"), "meta.json")))
+    out["model_went_with_it"] = meta.get("model")
+except Exception as exc:
+    out["model_went_with_it"] = "ERROR %s" % exc
+
+# quit leaves the loop, and leaving is not stopping.
+s2, rc2 = drive(b"quit\r", seconds=5.0)
+out["quit_returns"] = rc2
+# ctrl-c is the same answer
+s3, rc3 = drive(b"\x03", seconds=5.0)
+out["ctrl_c_returns"] = rc3
+# a key is a key: backspace takes one off, ctrl-u takes the line
+s4, _ = drive(b"abcd\x7f\x7f", seconds=1.0)
+out["backspace"] = s4.buffer
+s5, _ = drive(b"abcd\x15xy", seconds=1.0)
+out["ctrl_u"] = s5.buffer
+# an arrow key must not type its escape sequence into the box
+s6, _ = drive(b"a\x1b[Ab", seconds=1.0)
+out["arrow_ignored"] = s6.buffer
+print(json.dumps(out))
+EOF
+)
+jhas "help fills the log"                     "$r" "d['help_lines']==1"
+jhas "an unknown command is said, not fatal"  "$r" "d['unknown_said'] is True"
+jhas "model is remembered for the next send"  "$r" "d['model_set']=='gpt-6.2-astra'"
+jhas "a send asks before it spends"           "$r" "d['asks_first'] is True"
+jhas "and says that is what it costs"         "$r" "d['asks_about_spending'] is True"
+jhas "with nothing started while it asks"     "$r" "d['nothing_started_yet'] is True"
+jhas "n cancels it and says so"               "$r" "d['cancelled'] is True"
+jhas "y sends it"                             "$r" "d['sent'] is True"
+jhas "and the run appears on the screen"      "$r" "d['agent_names']==['beta']"
+jhas "the chosen model goes with the job"     "$r" "d['model_went_with_it']=='gpt-6.2-astra'"
+jhas "quit leaves the loop"                   "$r" "d['quit_returns']==0"
+jhas "and so does ctrl-c"                     "$r" "d['ctrl_c_returns']==0"
+jhas "backspace takes one character"          "$r" "d['backspace']=='ab'"
+jhas "ctrl-u takes the whole line"            "$r" "d['ctrl_u']=='xy'"
+jhas "an arrow key does not type itself"      "$r" "d['arrow_ignored']=='ab'"
+
+echo "the live screen, in a real terminal"
+out=$(env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+  "$CLI" ui --seconds 1 < /dev/null 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "the ui refuses a pipe, and says to use collect" \
+  || bad "the ui refuses a pipe, and says to use collect" "rc=$rc"
+has "and names what to use instead"    "$out" "collect"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import fcntl, json, os, pty, re, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.executable, [sys.executable, os.path.join(os.environ["ROOT"], "bin", "field-agent"),
+                              "ui", "--seconds", "4"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 26, 100, 0, 0))
+chunks = []
+def pump(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if not ready:
+            continue
+        try:
+            raw = os.read(fd, 65536)
+        except OSError:
+            return
+        if not raw:
+            return
+        chunks.append(raw.decode("utf-8", "replace"))
+pump(1.5)
+os.write(fd, b"help\r")
+pump(6)
+try:
+    _, status = os.waitpid(pid, 0)
+except OSError:
+    status = -1
+text = "".join(chunks)
+plain = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
+print(json.dumps({
+    "status": status,
+    "drew_table": "DOING" in plain,
+    # The log window is the last few lines, and help is nine at once, so the
+    # first of them is pushed off before any frame is drawn. Look for the last
+    # one, which is the one actually on screen.
+    "typed_took_effect": "this, and leave" in plain,
+    "alt_screen": "\x1b[?1049h" in text and "\x1b[?1049l" in text,
+    "frames": text.count("\x1b[H"),
+}))
+EOF
+)
+jhas "it draws the table in a pty"       "$r" "d['drew_table'] is True"
+jhas "and redraws, rather than once"     "$r" "d['frames']>2"
+jhas "what is typed takes effect"        "$r" "d['typed_took_effect'] is True"
+jhas "it uses the alternate screen"      "$r" "d['alt_screen'] is True"
+jhas "and gives the terminal back"       "$r" "d['status']==0"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

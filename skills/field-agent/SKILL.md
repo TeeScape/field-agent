@@ -26,8 +26,9 @@ task with the paths spelled out and the shape of the answer stated.
 | `collect` | read their reports, and start anything still queued |
 | `follow_up` | one more turn to an agent that already ran, keeping its context |
 
-The repository also ships `bin/field-agent`, a CLI over these same four functions. It is there
-for the user at a shell, not for you: call the tools. Shelling out to it would spend the same
+The repository also ships `bin/field-agent`, a CLI over these same four functions, and
+`field-agent ui`, a live screen with a command box. Both are there for the user at a shell, not
+for you: call the tools. Never start the ui - it takes over their terminal and waits for keys. Shelling out to it would spend the same
 quota while hiding the result behind a subprocess, and its text is written for a person.
 
 ## Four things that will bite you

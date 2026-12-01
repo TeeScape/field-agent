@@ -111,6 +111,53 @@ agent in the call, and anything finer takes `--jobs-file` with the same JSON the
 tool accepts. A half-flexible argv parser that silently applied `--writable` to the wrong
 agent would be worse than no shorthand at all.
 
+### The live screen
+
+`field-agent ui` is a screen that answers "how many are out, on what model, doing what" without
+you asking again, with a box at the bottom to type into.
+
+```
+field-agent 0.5.0                                        run 20261202-001100-aa31bc
+5 agents: 1 done, 1 failed, 1 queued, 2 running        queue drains here - type help
+-----------------------------------------------------------------------------------
+NAME           STATE     MODEL            TOKENS       TIME    DOING
+runner         running   default          45.8k/95     9s      $ cat mcp/runner.py
+server         running   gpt-6.2-astra    -/-          3s      thinking: what reser~
+fake           done      default          40.7k/94     10.2s   It prints an error to~
+audit          queued    gpt-6-astra      -/-          -       waiting for a free slot
+css            failed    default          -/-          4.0s    failed: The 'gpt-6-pro~
+-----------------------------------------------------------------------------------
+00:11:00  sent 3 agents on run 20261202-001100-aa31bc
+00:11:02  css failed after 4s
+-----------------------------------------------------------------------------------
+> send reviewer read src/ and report
+```
+
+`send`, `followup`, `collect`, `stop`, `report`, `runs`, `use RUN_ID`, `model NAME`, `help`,
+`quit`. A prompt is the rest of the line, verbatim — there are no quoting rules here to get
+wrong, and a prompt silently cut at the first unescaped space is a wasted allowance. The two
+commands that spend — `send` and `followup` — put a `[y/N]` question where the prompt line was
+and do nothing until you answer, so neither can happen on one keystroke.
+
+Three things worth knowing about it:
+
+- **The `DOING` column is read from codex's own event stream**, not guessed from the state word:
+  the shell command it is running right now, the message it just wrote, the file it changed.
+  codex wraps every command in your login shell, so `/bin/zsh -lc 'cat x.py'` is unwrapped to
+  `$ cat x.py` rather than spending two thirds of the column saying "a command".
+- **The model comes from what we recorded, because it is not in the stream.** codex's
+  `thread.started` carries a thread id and nothing else, so `dispatch` and `follow_up` now write
+  the resolved model into each agent's `meta.json`. `default` means codex's own default was used.
+- **Refreshing drains the queue**, exactly as `collect` does — a queued agent only ever starts
+  when something looks at the run, and its allowance was approved when it was sent. The header
+  says so, because a screen that quietly started agents would be the worst kind of surprise.
+  Leaving the screen stops nothing: it prints which agents are still out and how to collect them.
+
+No curses, no `rich`, no `textual` — ANSI escapes, `termios` and `select`, all standard library,
+because a watch screen is not worth this project's first dependency. The layout is a pure
+function from the agents on disk to a list of lines, which is how the suite asserts on a whole
+screen with no terminal involved; the terminal half gets a real pty.
+
 ## Three limits, stated rather than discovered
 
 - **Queued agents do not start by themselves.** Beyond `max_parallel` (default 3) they wait, and
@@ -305,7 +352,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-273 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+336 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a
@@ -333,6 +380,7 @@ turns two red.
 .claude-plugin/     plugin.json + marketplace.json (this repo is its own marketplace)
 mcp/                field-agent-server.py, and runner.py which builds argv and reads state
 bin/field-agent     the CLI, a front end over the very same functions
+mcp/ui.py           the live screen, and the only part that owns a terminal
 commands/send.md    the /field-agent:send command
 skills/field-agent/ when to send an agent, and when not to
 tests/              the suite, and the free codex it runs against

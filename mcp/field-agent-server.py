@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -742,13 +742,14 @@ def tool_dispatch(args):
         if job.get("schema"):
             write_private(os.path.join(job_dir, "schema.json"),
                           json.dumps(runner.strict_schema(job["schema"])))
+        model = job.get("model") or args.get("model") or cfg.get("model")
         argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
                                        model=args.get("model") or cfg.get("model"),
                                        ignore_user_config=ignore_user_config)
         cwd = os.path.abspath(os.path.expanduser(job.get("cwd") or cfg.get("default_cwd") or os.getcwd()))
         write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
         write_meta(job_dir, {
-            "name": job["name"], "mode": mode, "cwd": cwd,
+            "name": job["name"], "mode": mode, "cwd": cwd, "model": model,
             "sandbox": None if mode != "exec" else ("workspace-write" if job.get("writable") else "read-only"),
             "schema": bool(job.get("schema")),
             "state": "planned" if dry else "queued", "pid": None,
@@ -958,6 +959,7 @@ def tool_follow_up(args):
         write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
         cwd = previous["cwd"] or run["dir"]
         write_meta(job_dir, {"name": label, "mode": "resume", "cwd": cwd,
+                             "model": job.get("model") or config().get("model"),
                              "sandbox": None, "schema": bool(job["schema"]),
                              "state": "queued", "pid": None, "queued_at": time.time()})
     except BaseException:
