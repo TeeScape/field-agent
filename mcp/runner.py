@@ -185,6 +185,22 @@ def build_argv(job, job_dir, codex_bin="codex", model=None, ignore_user_config=T
     return argv, mode
 
 
+# The whole promise of field-agent is that it runs on the subscription the
+# user already pays for. codex picks its credentials up from the environment
+# before anything else, so a shell that happens to export a billed key - a
+# project .envrc, a leftover export - silently turned every agent into an API
+# call against that key. Taking them out of the child environment is the only
+# place that promise can actually be kept.
+BILLED_ENV = ("OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_BASE_URL",
+              "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT")
+
+
+def plan_env():
+    """The environment a codex child gets: this one, minus any billed key."""
+    env = {k: v for k, v in os.environ.items() if k not in BILLED_ENV}
+    return env
+
+
 def spawn(argv, job_dir, cwd):
     """Start one agent, detached enough to outlive this tool call.
 
@@ -210,7 +226,7 @@ def spawn(argv, job_dir, cwd):
         proc = subprocess.Popen(
             ["/bin/sh", "-c", wrapper, exit_path] + argv,
             cwd=cwd, stdin=subprocess.DEVNULL, stdout=events, stderr=errlog,
-            start_new_session=True)
+            env=plan_env(), start_new_session=True)
     finally:
         events.close()
         errlog.close()

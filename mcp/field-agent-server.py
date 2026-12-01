@@ -464,6 +464,7 @@ def tool_check_setup(_args):
     if binary:
         try:
             out = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
+                                 env=runner.plan_env(),
                                  capture_output=True, text=True, timeout=20)
             version = (out.stdout or out.stderr or "").strip().splitlines()[0]
         except Exception as exc:
@@ -609,6 +610,14 @@ def tool_collect(args):
 
     deadline = time.time() + wait
     while True:
+        # Re-read the run each poll. A collect that waits holds a name list
+        # from the moment it started, so a follow-up another server added
+        # while it waited was invisible and the wait could return "everything
+        # is in" with an agent still spending quota.
+        try:
+            run = load_run(run_id)
+        except RuntimeError:
+            pass
         agents = agents_of(run)
         if not run.get("dry_run") and any(a["state"] == "queued" for a in agents):
             # collect starts queued agents, which is a real codex run, so the
@@ -723,19 +732,21 @@ def tool_follow_up(args):
         return {"content": [{"type": "text", "text": "Dry run, nothing started:\n  " + " ".join(argv)}],
                 "structuredContent": {"run_id": run_id, "argv": argv, "dry_run": True}}
 
-    # The name goes in, and the job is marked as starting, BEFORE the spawn.
-    # A server killed between spawn and the pid write used to leave a
-    # directory that still read "queued" with a live codex child inside it:
-    # the next collect would start a second one. Claimed and recorded first,
-    # the worst case is an agent reported as failed that did some work, which
-    # is the honest answer rather than a second allowance.
-    add_name(run, label)
-    claim(job_dir)
+    # Order matters, and the first version of this got it wrong: publishing
+    # the name while the job still read "queued" handed another server's
+    # collect a job it was entitled to start, and the claim's answer was
+    # thrown away, so both spawned. Claim it, record it as starting, and only
+    # then publish the name - by which time no drain will touch it.
+    if not claim(job_dir):
+        raise RuntimeError(
+            "%s is already claimed by another field-agent process; it is "
+            "running or just ran. collect it instead of resuming it twice." % label)
     meta_path = os.path.join(job_dir, "meta.json")
     with open(meta_path, "r", encoding="utf-8") as fh:
         meta = json.load(fh)
     meta.update({"state": "starting", "started_at": time.time()})
     write_meta(job_dir, meta)
+    add_name(run, label)
     pid = runner.spawn(argv, job_dir, cwd)
     meta.update({"pid": pid, "state": "running", "started_at": time.time()})
     write_meta(job_dir, meta)

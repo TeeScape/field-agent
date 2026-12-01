@@ -4,6 +4,7 @@
 # refuses to run if its stdin is not /dev/null.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export ROOT
 SERVER="$ROOT/mcp/field-agent-server.py"
 export SERVER
 FAKE="$ROOT/tests/fake-codex"
@@ -450,6 +451,62 @@ print(json.dumps({"started": started}))
 EOF
 )
 jhas "a lost claim still occupies a slot"   "$r" "d['started']==[]"
+
+echo
+echo "the billed key never reaches a child"
+cat > "$WORK/envprobe" <<'EOF'
+#!/bin/sh
+echo "KEY=[${OPENAI_API_KEY:-unset}] BASE=[${OPENAI_BASE_URL:-unset}]" >&2
+exit 0
+EOF
+chmod +x "$WORK/envprobe"
+r=$(OPENAI_API_KEY=sk-must-not-reach OPENAI_BASE_URL=http://nope python3 - "$WORK" <<'EOF'
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("r", os.path.join(os.environ["ROOT"], "mcp/runner.py"))
+r = importlib.util.module_from_spec(spec); spec.loader.exec_module(r)
+d = os.path.join(sys.argv[1], "envjob"); os.makedirs(d, exist_ok=True)
+# codex reads its credentials from the environment before anything else, so a
+# shell that exports a billed key would turn every agent into an API call.
+r.spawn([os.path.join(sys.argv[1], "envprobe")], d, d)
+for _ in range(50):
+    time.sleep(0.1)
+    if os.path.exists(os.path.join(d, "exit")):
+        break
+print(open(os.path.join(d, "stderr.log")).read())
+EOF
+)
+has  "the child sees no OPENAI_API_KEY"     "$r" "KEY=[unset]"
+has  "and no OPENAI_BASE_URL"               "$r" "BASE=[unset]"
+
+echo
+echo "a follow-up is claimed before it is published"
+r=$(python3 - "$HOMEDIR" <<'EOF'
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+d = os.path.join(sys.argv[1], "runs", "20260101-000001-bbbbbb")
+os.makedirs(os.path.join(d, "src+2"), exist_ok=True)
+fa.write_private(os.path.join(d, "run.json"),
+                 json.dumps({"run_id": "20260101-000001-bbbbbb", "names": ["src", "src+2"],
+                             "max_parallel": 4, "created_at": time.time()}))
+# follow_up claims the turn, marks it starting, THEN publishes the name. A
+# drain must never find it queued, and a second follow_up must be refused
+# rather than spawning a second codex into the same directory.
+fa.write_private(os.path.join(d, "src+2", "meta.json"),
+                 json.dumps({"name": "src+2", "state": "starting", "pid": None,
+                             "started_at": time.time()}))
+fa.claim(os.path.join(d, "src+2"))
+run = fa.load_run("20260101-000001-bbbbbb")
+agents = fa.agents_of(run)
+state = [a["state"] for a in agents if a["name"] == "src+2"][0]
+started = fa.drain(run, agents, os.environ["FAKE"])
+print(json.dumps({"state": state, "started": started,
+                  "second_claim": fa.claim(os.path.join(d, "src+2"))}))
+EOF
+)
+jhas "a published follow-up is not queued"  "$r" "d['state']=='starting'"
+jhas "so a drain will not start it"         "$r" "d['started']==[]"
+jhas "and a second claim is refused"        "$r" "d['second_claim'] is False"
 
 echo
 echo "check_setup"
