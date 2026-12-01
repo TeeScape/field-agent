@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""field-agent, as a command you type.
+
+The MCP server exists so Claude can send codex agents out. This is the same
+thing for a person at a shell: it imports that server and calls the very same
+four functions behind its tools, so there is one implementation of the state
+machine, the queue, the sandbox guard and the environment scrubbing, and no
+second copy to drift.
+
+What it does NOT do is reuse the server's wording. Those strings are written
+to an LLM ("this spends the user's quota", "do not start more") and read
+wrongly to the person who typed the command, who IS the user. So every
+subcommand renders its own output from the structured result.
+
+Exit codes, because this is meant to be used in scripts:
+  0  did what you asked
+  1  it refused, or something failed
+  2  you typed it wrong
+  3  the run FINISHED and at least one agent failed
+
+3 is deliberately terminal-only. An earlier version returned it the moment any
+agent read as failed, which is worse than useless: queued agents only ever
+start inside collect, so a caller that treats 3 as "stop collecting" would
+abandon the agents it had already paid for.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER_PATH = os.path.join(os.path.dirname(HERE), "mcp", "field-agent-server.py")
+
+
+def load_server():
+    """Import the server module by path.
+
+    Its filename has a hyphen in it, so it is not importable by name. The home
+    directory and the codex binary are resolved at import time from the
+    environment, which is why nothing here may set them afterwards.
+    """
+    if not os.path.isfile(SERVER_PATH):
+        die("cannot find the server next to this script: %s" % SERVER_PATH)
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "mcp"))
+    spec = importlib.util.spec_from_file_location("field_agent_server", SERVER_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def die(msg, code=1):
+    sys.stderr.write("field-agent: %s\n" % msg)
+    raise SystemExit(code)
+
+
+# A `-` prompt can only be honoured once: stdin is a stream, and the second
+# reader gets "". Silently passing an empty prompt to the second agent would
+# spend an allowance on nothing, so asking twice is an error.
+_STDIN = {"used": False}
+
+
+def read_value(value, what):
+    """A prompt, verbatim or from a file.
+
+    `@path` reads a file and `-` reads stdin, and both exist for one reason:
+    a prompt passed on the command line is in this process's argv, which every
+    other process of this user can read. The README says so plainly.
+    """
+    if value == "-":
+        if _STDIN["used"]:
+            die("only one prompt can come from stdin; the second - would be empty. "
+                "Put the others in files and pass @path.", 2)
+        _STDIN["used"] = True
+        text = sys.stdin.read()
+        if not text.strip():
+            die("stdin was empty, so %s would be blank" % what, 2)
+        return text
+    if value.startswith("@"):
+        path = os.path.expanduser(value[1:])
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return fh.read()
+        except OSError as exc:
+            die("cannot read %s for %s: %s" % (path, what, exc.strerror or exc))
+    return value
+
+
+def read_json(value, what):
+    """JSON given inline, or in a file as @path, or on stdin as -."""
+    raw = read_value(value, what)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        die("%s is not valid JSON: %s" % (what, exc), 2)
+
+
+def read_json_file(path, what):
+    """JSON in a file named plainly, because --jobs-file takes a PATH.
+
+    The first version sent this through read_json, which only reads a file for
+    @path - so `--jobs-file jobs.json` tried to parse the string "jobs.json"
+    as JSON and refused it. A flag whose metavar says PATH has to take a path.
+    """
+    if path == "-":
+        return read_json("-", what)
+    try:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        die("cannot read %s for %s: %s" % (path, what, exc.strerror or exc))
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        die("%s is not valid JSON: %s" % (what, exc), 2)
+
+
+def emit_json(obj):
+    json.dump(obj, sys.stdout, indent=1, sort_keys=True)
+    sys.stdout.write("\n")
+
+
+def known_names(run, names):
+    """Refuse a name the run does not have, instead of filtering it away.
+
+    Both collect and stop take --names, and both used to drop an unknown one
+    quietly: a typo meant "no agents matched", which prints a cheerful nothing
+    and exits 0. For stop that reads as "everything had already finished".
+    """
+    unknown = [n for n in names if n not in run["names"]]
+    if unknown:
+        die("run %s has no agent called %s (it has: %s)"
+            % (run.get("run_id", "?"), ", ".join(repr(n) for n in unknown),
+               ", ".join(run["names"])), 2)
+    return list(names)
+
+
+def positive(value, what):
+    if value is None:
+        return None
+    if value <= 0:
+        die("%s must be 1 or more, not %d" % (what, value), 2)
+    return value
+
+
+# ---------------------------------------------------------------- rendering
+
+def render_agent(a, indent="  ", full=False, body=True):
+    out = ["%s%-14s %-9s %s" % (indent, a["name"], a["state"], a.get("cwd") or "")]
+    bits = []
+    if a.get("tokens"):
+        bits.append("%s in / %s out tokens" % (a["tokens"].get("input_tokens", "?"),
+                                               a["tokens"].get("output_tokens", "?")))
+    if a.get("duration_s") is not None:
+        bits.append("%ss" % a["duration_s"])
+    if a.get("thread_id"):
+        bits.append("thread %s" % a["thread_id"])
+    if bits:
+        out.append("%s  %s" % (indent, ", ".join(bits)))
+    if a["state"] == "failed":
+        code = a.get("exit_code")
+        out.append("%s  exit %s" % (indent, code if code is not None
+                                    else "unknown: it died without recording one"))
+        if a.get("error"):
+            out.append("%s  %s" % (indent, a["error"]))
+    if a.get("start_error"):
+        out.append("%s  could not start: %s" % (indent, a["start_error"]))
+    if body and a.get("report") not in (None, ""):
+        text = (a["report"] if isinstance(a["report"], str)
+                else json.dumps(a["report"], indent=1))
+        out.append("")
+        out += ["%s  %s" % (indent, line) for line in text.splitlines()]
+        out.append("")
+    if a.get("report_truncated"):
+        out.append("%s  (cut here; all of it is in %s)" % (indent, a.get("report_path")))
+    if a.get("report_parse_error"):
+        out.append("%s  (%s)" % (indent, a["report_parse_error"]))
+    if full and a.get("stderr_tail"):
+        out.append("%s  stderr:" % indent)
+        out += ["%s    %s" % (indent, line)
+                for line in a["stderr_tail"][-1200:].splitlines()]
+    return out
+
+
+def exit_for(structured):
+    """3 only for a finished run with a failed agent. See the module docstring."""
+    if not structured.get("done"):
+        return 0
+    return 3 if any(a["state"] == "failed" for a in structured["agents"]) else 0
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_doctor(fa, args):
+    res = fa.tool_check_setup({})
+    s = res["structuredContent"]
+    if args.json:
+        emit_json(s)
+    else:
+        print(res["content"][0]["text"])
+    return 0 if s["ready"] else 1
+
+
+def jobs_from_args(fa, args):
+    per_job = [("--cwd", args.cwd), ("--writable", args.writable),
+               ("--worktree", args.worktree), ("--add-dir", args.add_dir),
+               ("--schema", args.schema)]
+    if args.jobs_file:
+        # The file carries each job's own settings, so the shorthand flags have
+        # nothing to apply to. Ignoring them quietly meant a --writable that
+        # never took effect, discovered only by reading what the agents did.
+        given = [flag for flag, value in per_job if value]
+        if given:
+            die("--jobs-file carries each job's own settings, so %s would be ignored. "
+                "Put it in the file." % ", ".join(given), 2)
+        if args.pairs:
+            die("--jobs-file replaces the NAME PROMPT pairs; you gave both.", 2)
+        jobs = read_json_file(args.jobs_file, "the jobs file")
+        if not isinstance(jobs, list) or not jobs:
+            die("the jobs file must hold a non-empty JSON array of jobs", 2)
+        return jobs
+    if not args.pairs:
+        die("give NAME PROMPT pairs, or --jobs-file", 2)
+    if len(args.pairs) % 2:
+        die("every agent needs a name AND a prompt; got an odd number of words. "
+            "Quote a prompt that has spaces in it.", 2)
+    schema = read_json(args.schema, "the schema") if args.schema else None
+    jobs = []
+    for i in range(0, len(args.pairs), 2):
+        name, prompt = args.pairs[i], args.pairs[i + 1]
+        job = {"name": name, "prompt": read_value(prompt, "the prompt for %s" % name)}
+        if args.cwd:
+            job["cwd"] = args.cwd
+        if args.writable:
+            job["writable"] = True
+        if args.worktree:
+            job["worktree"] = True
+        if args.add_dir:
+            job["add_dir"] = list(args.add_dir)
+        if schema is not None:
+            job["schema"] = schema
+        jobs.append(job)
+    return jobs
+
+
+def cmd_send(fa, args):
+    jobs = jobs_from_args(fa, args)
+    call = {"jobs": jobs}
+    if positive(args.parallel, "--parallel"):
+        call["max_parallel"] = args.parallel
+    if args.model:
+        call["model"] = args.model
+    if args.dry_run:
+        call["dry_run"] = True
+    positive(args.wait, "--wait")
+    res = fa.tool_dispatch(call)
+    s = res["structuredContent"]
+
+    # With --json exactly one JSON document reaches stdout and no prose does.
+    # The first version printed the human report and then the JSON whenever
+    # --wait was given, which no parser survives.
+    if args.json:
+        if args.wait and not s.get("dry_run"):
+            later = fa.tool_collect({"run_id": s["run_id"],
+                                     "wait_seconds": min(300, args.wait)})["structuredContent"]
+            later["launched"] = s["launched"]
+            later["max_parallel"] = s["max_parallel"]
+            emit_json(later)
+            return exit_for(later)
+        emit_json(s)
+        return 0 if s.get("dry_run") or s["launched"] else 1
+
+    if s.get("dry_run"):
+        print("Planned %d agent%s. Nothing started, nothing spent."
+              % (len(s["agents"]), "" if len(s["agents"]) == 1 else "s"))
+        print(s["run_dir"])
+        for a in s["agents"]:
+            print("\n  %-14s %s\n    %s" % (a["name"], a["mode"], " ".join(a["argv"])))
+        return 0
+
+    print("Run %s" % s["run_id"])
+    print("Started %d of %d; %d queued (%d run at once)."
+          % (s["launched"], len(s["agents"]), s["queued"], s["max_parallel"]))
+    for a in s["agents"]:
+        print("\n".join(render_agent(a, body=False)))
+    if s["queued"]:
+        print("\nQueued agents start when you collect. Nothing runs in the background, "
+              "so collecting is not optional:")
+    else:
+        print("")
+    print("  field-agent collect %s --wait 120" % s["run_id"])
+    if not s["launched"]:
+        # dispatch logs a per-job failure to stderr and carries on, so without
+        # this a run where nothing started at all exits 0 and a script believes
+        # it has agents out.
+        die("nothing started. The run directory is %s; the reason is on stderr above."
+            % s["run_dir"])
+    print("Each running agent is spending your ChatGPT allowance.")
+    if args.wait:
+        print("")
+        return cmd_collect(fa, argparse.Namespace(
+            run=s["run_id"], wait=min(300, args.wait), names=None,
+            full=False, json=False))
+    return 0
+
+
+def cmd_collect(fa, args):
+    call = {}
+    if args.run:
+        call["run_id"] = args.run
+    if args.wait:
+        call["wait_seconds"] = positive(args.wait, "--wait")
+    if args.names:
+        call["names"] = known_names(fa.load_run(args.run or fa.latest_run()), args.names)
+    if args.full:
+        call["full"] = True
+    res = fa.tool_collect(call)
+    s = res["structuredContent"]
+    if args.json:
+        emit_json(s)
+        return exit_for(s)
+    counts = ", ".join("%d %s" % (n, st) for st, n in sorted(s["counts"].items()))
+    print("Run %s - %s" % (s["run_id"], "everything is in" if s["done"] else "still working"))
+    print("  %s\n" % counts)
+    for a in s["agents"]:
+        print("\n".join(render_agent(a, full=args.full)))
+    if not s["done"]:
+        waiting = s["counts"].get("running", 0) + s["counts"].get("starting", 0)
+        if waiting:
+            print("\n%d still running, spending your allowance. Collect again, or wait:"
+                  % waiting)
+        else:
+            print("\nNothing is running: the rest are queued and start on the next collect:")
+        print("  field-agent collect %s --wait 120" % s["run_id"])
+    return exit_for(s)
+
+
+def cmd_follow_up(fa, args):
+    call = {"name": args.name,
+            "prompt": read_value(args.prompt, "the prompt")}
+    if args.run:
+        call["run_id"] = args.run
+    if args.model:
+        call["model"] = args.model
+    if args.schema:
+        call["schema"] = read_json(args.schema, "the schema")
+    if args.dry_run:
+        call["dry_run"] = True
+    res = fa.tool_follow_up(call)
+    s = res["structuredContent"]
+    if args.json:
+        emit_json(s)
+        return 0
+    if s.get("dry_run"):
+        print("Planned, nothing started:\n  %s" % " ".join(s["argv"]))
+        return 0
+    print("Resumed %s as %s on thread %s (pid %s)."
+          % (args.name, s["name"], s["thread_id"], s["pid"]))
+    print("A resumed turn carries no sandbox flag: codex exec resume accepts none.")
+    print("  field-agent collect %s --wait 120" % s["run_id"])
+    return 0
+
+
+def cmd_runs(fa, args):
+    positive(args.limit, "--limit")
+    try:
+        ids = sorted(n for n in os.listdir(fa.RUNS) if fa.runner.RUN_ID_RE.match(n))
+    except OSError:
+        ids = []
+    if not ids:
+        print("No runs in %s yet." % fa.HOME)
+        return 0
+    ids = ids[-args.limit:]
+    rows = []
+    for rid in reversed(ids):
+        try:
+            run = fa.load_run(rid)
+            agents = fa.agents_of(run)
+        except Exception as exc:
+            rows.append({"run_id": rid, "error": str(exc), "agents": []})
+            continue
+        counts = {}
+        for a in agents:
+            counts[a["state"]] = counts.get(a["state"], 0) + 1
+        rows.append({"run_id": rid, "dry_run": bool(run.get("dry_run")),
+                     "counts": counts, "names": [a["name"] for a in agents]})
+    if args.json:
+        emit_json(rows)
+        return 0
+    for r in rows:
+        if r.get("error"):
+            print("%s  unreadable: %s" % (r["run_id"], r["error"]))
+            continue
+        print("%s  %-18s %s"
+              % (r["run_id"],
+                 ", ".join("%d %s" % (n, s) for s, n in sorted(r["counts"].items())),
+                 ("planned only" if r["dry_run"] else ", ".join(r["names"]))))
+    return 0
+
+
+def cmd_report(fa, args):
+    """The whole report, off disk, uncut.
+
+    collect answers with at most REPORT_LIMIT of it because that answer is
+    going into a model's context. Here it is going into a pipe, so there is no
+    reason to cut it - this reads the file the agent actually wrote, as bytes,
+    so a report in any encoding survives a stdout that is not UTF-8.
+    """
+    run_id = args.run or fa.latest_run()
+    run = fa.load_run(run_id)
+    job_dir = fa.job_dir_of(run, args.name)
+    if job_dir is None:
+        die("run %s has no agent called %r (it has: %s)"
+            % (run_id, args.name, ", ".join(run["names"])))
+    path = os.path.join(job_dir, "final.txt")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        state = fa.runner.read_agent(job_dir)["state"]
+        die("%s has written no report yet; it is %s" % (args.name, state))
+    out = getattr(sys.stdout, "buffer", None)
+    if out is None:
+        sys.stdout.write(data.decode("utf-8", "replace"))
+    else:
+        out.write(data)
+        out.flush()
+    return 0
+
+
+def ours(job_dir, pid, started_at):
+    """Is this pid really this agent, positively?
+
+    stop() signals a process GROUP, the only unrecoverable thing this command
+    does, so the question has to be answered in the affirmative rather than by
+    failing to disprove it.
+
+    runner.alive() is not enough, and the first version of this trusted it. It
+    asks whether the pid began BEFORE the recorded start - but a pid recycled
+    after a reboot belongs to a process that began AFTER it, which is the only
+    way a stale pid can be live at all. So alive() calls a stranger alive, and
+    on that answer this would have SIGTERMed their process group. Measured, not
+    reasoned: a `sleep` started now, with started_at two hours ago, passes
+    alive().
+
+    Two checks instead, both positive, and anything unanswerable is a no:
+      - the process began about when we recorded that we started it, and
+      - its command line still names this agent's own directory.
+    """
+    def ask(fmt):
+        out = subprocess.run(["ps", "-ww", "-p", str(int(pid)), "-o", fmt],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
+        return (out.stdout or "").strip()
+
+    try:
+        stamp = ask("lstart=")
+        if not stamp:
+            return False, "it is not running any more"
+        if started_at:
+            began = time.mktime(time.strptime(stamp))
+            if abs(began - started_at) > 120:
+                return False, ("pid %s began %s, not when this agent did: it is someone "
+                               "else's process now" % (pid, stamp))
+        command = ask("command=") or ask("args=")
+        if not command:
+            return False, "cannot read pid %s's command line, so it will not be signalled" % pid
+        if job_dir and job_dir not in command:
+            return False, "pid %s is running something else (%s)" % (pid, command[:60])
+    except Exception as exc:
+        return False, "cannot identify pid %s (%s), so it will not be signalled" % (pid, exc)
+    return True, None
+
+
+def cmd_stop(fa, args):
+    run_id = args.run or fa.latest_run()
+    run = fa.load_run(run_id)
+    if args.names:
+        known_names(run, args.names)
+    agents = fa.agents_of(run)
+    wanted = set(args.names or [])
+    stopped, skipped, stuck = [], [], []
+    for a in agents:
+        if wanted and a["name"] not in wanted:
+            continue
+        if a["state"] not in ("running", "starting"):
+            skipped.append((a["name"], a["state"]))
+            continue
+        if not a.get("pid"):
+            # "starting" means a claim and no pid yet: a codex may be coming up
+            # right now and there is nothing to signal. Saying nothing here read
+            # as "already finished", which is the opposite of the truth.
+            stuck.append((a["name"], "no pid recorded yet; if it did start, it is still "
+                                     "running and has to be killed by hand"))
+            continue
+        job_dir = fa.job_dir_of(run, a["name"])
+        started_at = None
+        if job_dir:
+            try:
+                with open(os.path.join(job_dir, "meta.json"), "r", encoding="utf-8") as fh:
+                    started_at = json.load(fh).get("started_at")
+            except (OSError, ValueError):
+                pass
+        is_ours, why = ours(job_dir, a["pid"], started_at)
+        if not is_ours:
+            stuck.append((a["name"], why))
+        elif fa.runner.stop(a["pid"]):
+            stopped.append(a["name"])
+        else:
+            stuck.append((a["name"], "could not signal pid %s" % a["pid"]))
+    fa.runner.reap()
+    if args.json:
+        emit_json({"run_id": run_id, "stopped": stopped,
+                   "not_stopped": [{"name": n, "why": w} for n, w in stuck],
+                   "left_alone": [{"name": n, "state": s} for n, s in skipped]})
+        return 1 if stuck else 0
+    if stopped:
+        print("Stopped %s in run %s." % (", ".join(stopped), run_id))
+        print("A stopped agent has already spent what it spent; that is not refunded.")
+    elif not stuck:
+        print("Nothing to stop in run %s." % run_id)
+    for name, state in skipped:
+        print("  %-14s left alone (%s)" % (name, state))
+    for name, why in stuck:
+        print("  %-14s NOT stopped: %s" % (name, why))
+    return 1 if stuck else 0
+
+
+# ---------------------------------------------------------------- argv
+
+def build_parser(version="?"):
+    p = argparse.ArgumentParser(
+        prog="field-agent",
+        description="Send codex agents out on jobs and collect their reports. "
+                    "They run on your ChatGPT plan through the official codex CLI.",
+        epilog="Exit codes: 0 fine, 1 refused or failed, 2 bad usage, "
+               "3 a FINISHED run had a failed agent.")
+    p.add_argument("--version", action="version", version="field-agent %s" % version)
+    sub = p.add_subparsers(dest="cmd")
+
+    d = sub.add_parser("doctor", help="is codex installed and signed in, and what will it do")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("send", help="start agents (spends your ChatGPT allowance)",
+                       description="field-agent send reviewer 'read X and report' tests @brief.txt")
+    s.add_argument("pairs", nargs="*", metavar="NAME PROMPT",
+                   help="one name and one prompt per agent. A prompt of @path is read from "
+                        "that file and - from stdin, which also keeps it out of argv.")
+    s.add_argument("--jobs-file", metavar="PATH", help="a file holding a JSON array of jobs, or -; "
+                                                       "the only way to give each agent its own settings")
+    s.add_argument("--cwd", help="absolute path every agent works in (default: here)")
+    s.add_argument("--writable", action="store_true", help="let them write inside cwd")
+    s.add_argument("--worktree", action="store_true", help="each in a throwaway git worktree")
+    s.add_argument("--add-dir", action="append", metavar="PATH")
+    s.add_argument("--schema", metavar="@PATH|JSON", help="a JSON Schema the answer must fit, inline or as @path")
+    s.add_argument("--model", help="model for every job (see README: your plan may refuse it)")
+    s.add_argument("--parallel", type=int, metavar="N", help="how many run at once")
+    s.add_argument("--wait", type=int, metavar="SECONDS", help="collect afterwards, waiting this long")
+    s.add_argument("--dry-run", action="store_true", help="build and show the argv, start nothing")
+    s.add_argument("--json", action="store_true", help="one JSON document and no prose")
+    s.set_defaults(fn=cmd_send)
+
+    c = sub.add_parser("collect", help="read what came back, and start what was queued")
+    c.add_argument("run", nargs="?", help="default: the most recent run")
+    c.add_argument("--wait", type=int, metavar="SECONDS", default=0, help="up to 300")
+    c.add_argument("--names", nargs="+", metavar="NAME")
+    c.add_argument("--full", action="store_true", help="include each agent's stderr tail")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_collect)
+
+    f = sub.add_parser("follow-up", help="one more turn to an agent that finished (spends quota)")
+    f.add_argument("name")
+    f.add_argument("prompt", help="@path and - work here too")
+    f.add_argument("--run", help="default: the most recent run")
+    f.add_argument("--model")
+    f.add_argument("--schema", metavar="@PATH|JSON")
+    f.add_argument("--dry-run", action="store_true")
+    f.add_argument("--json", action="store_true")
+    f.set_defaults(fn=cmd_follow_up)
+
+    r = sub.add_parser("runs", help="the runs on this machine")
+    r.add_argument("--limit", type=int, default=20)
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(fn=cmd_runs)
+
+    g = sub.add_parser("report", help="one agent's whole report on stdout, uncut")
+    g.add_argument("name")
+    g.add_argument("--run")
+    g.set_defaults(fn=cmd_report)
+
+    k = sub.add_parser("stop", help="signal the agents of a run that are still running")
+    k.add_argument("run", nargs="?")
+    k.add_argument("--names", nargs="+", metavar="NAME")
+    k.add_argument("--json", action="store_true")
+    k.set_defaults(fn=cmd_stop)
+    return p
+
+
+def main(argv=None):
+    fa = load_server()
+    parser = build_parser(fa.SERVER_VERSION)
+    args = parser.parse_args(argv)
+    if not getattr(args, "fn", None):
+        # An error path, so the help goes to stderr: a pipeline that got it on
+        # stdout would read the help text as the answer.
+        parser.print_help(sys.stderr)
+        return 2
+    try:
+        code = args.fn(fa, args)
+        sys.stdout.flush()
+        return code
+    except SystemExit:
+        raise
+    except BrokenPipeError:
+        # `field-agent report x | head` closes the pipe under us. That is the
+        # reader's business, not a failure, and without this the OSError branch
+        # below turned it into "field-agent: ..." and exit 1. Point the fd at
+        # /dev/null so the interpreter's own flush at exit stays quiet too.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+        return 0
+    except KeyboardInterrupt:
+        # Agents are separate processes: ^C here stops the waiting, not them.
+        sys.stderr.write("\nfield-agent: stopped waiting. The agents are still running; "
+                         "collect or stop them.\n")
+        return 1
+    except fa.runner.Invalid as exc:
+        # Invalid subclasses Exception, not ValueError, so it used to come out
+        # as a traceback - and a rejected job is a usage error, not a crash.
+        die(str(exc) or "invalid input", 2)
+    except (ValueError, RuntimeError, OSError) as exc:
+        die(str(exc) or exc.__class__.__name__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

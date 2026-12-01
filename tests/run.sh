@@ -1082,6 +1082,319 @@ jhas "reap() collects the finished child"    "$r" "d['reaped']==1"
 jhas "and it cannot be waited for twice"     "$r" "d['again']=='ECHILD'"
 jhas "and the pid is no longer tracked"      "$r" "d['tracked']==0"
 
+# The CLI is a front-end over the same four functions the server's tools call,
+# so what is worth testing here is only what the CLI itself adds: argv, exit
+# codes, the file/stdin prompt, and the one place it deliberately does NOT
+# behave like the tool (report, which is uncut).
+echo "the same thing, typed at a shell"
+CLI="$ROOT/bin/field-agent"
+CLIHOME="$WORK/clihome"; mkdir -p "$CLIHOME"
+cli() { env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" "$CLI" "$@"; }
+
+[ -x "$CLI" ] && ok "the CLI is executable" || bad "the CLI is executable" "chmod +x"
+out=$(cli --version 2>&1); rc=$?
+# Taken from the server, not written here: a hardcoded version is a test that
+# has to be edited on every release, and one day is not.
+SV=$(sed -n 's/^SERVER_VERSION = "\(.*\)"$/\1/p' "$SERVER")
+has "it reports the same version as the server" "$out" "$SV"
+[ "$rc" -eq 0 ] && ok "and exits 0 doing it" || bad "and exits 0 doing it" "rc=$rc"
+
+out=$(cli doctor 2>&1); rc=$?
+has "doctor finds the fake binary"       "$out" "codex-cli 0.0.0-fake"
+[ "$rc" -eq 0 ] && ok "and exits 0 when ready" || bad "and exits 0 when ready" "rc=$rc"
+out=$(env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="/nonexistent/codex" "$CLI" doctor 2>&1); rc=$?
+[ "$rc" -eq 1 ] && ok "and 1 when codex is missing" || bad "and 1 when codex is missing" "rc=$rc"
+
+out=$(cli send one 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "an odd number of words is a usage error" \
+  || bad "an odd number of words is a usage error" "rc=$rc out=$out"
+has "and it says what the pairs are for" "$out" "name AND a prompt"
+out=$(cli nosuchverb 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "so is a subcommand that does not exist" \
+  || bad "so is a subcommand that does not exist" "rc=$rc"
+
+printf 'the brief came out of a file\n' > "$WORK/brief.txt"
+out=$(cli send fromfile "@$WORK/brief.txt" --dry-run 2>&1)
+has "a prompt reads from @file"   "$out" "the brief came out of a file"
+out=$(printf 'the brief came off stdin\n' | cli send fromstdin - --dry-run 2>&1)
+has "and from stdin with -"       "$out" "the brief came off stdin"
+out=$(cli send missing "@$WORK/nope.txt" --dry-run 2>&1); rc=$?
+[ "$rc" -eq 1 ] && ok "an unreadable prompt file is an error, not a traceback" \
+  || bad "an unreadable prompt file is an error, not a traceback" "rc=$rc"
+hasnt "and it is not a traceback" "$out" "Traceback"
+
+out=$(cli send dry1 "p" --dry-run 2>&1)
+has "a dry run says nothing was spent" "$out" "nothing spent"
+out=$(cli runs 2>&1)
+has "and the run it wrote is marked planned only" "$out" "planned only"
+
+out=$(cli send a "p" b "p" --parallel 1 2>&1)
+has "a real send reports the queue"  "$out" "1 queued"
+has "and names the collect to run"   "$out" "field-agent collect"
+RID=$(printf '%s' "$out" | sed -n '1s/^Run //p')
+case "$RID" in
+  [0-9]*-[0-9]*-*) ok "and prints the run id first" ;;
+  *) bad "and prints the run id first" "[$RID]" ;;
+esac
+
+out=$(cli collect "$RID" --wait 30 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "collect exits 0 when every agent is done" \
+  || bad "collect exits 0 when every agent is done" "rc=$rc out=${out:0:200}"
+has "and drains the queue it was told about" "$out" "2 done"
+r=$(cli collect "$RID" --json 2>/dev/null)
+jhas "--json is machine-readable"      "$r" "d['run_id']=='$RID'"
+jhas "with every agent in it"          "$r" "len(d['agents'])==2"
+jhas "and done true"                   "$r" "d['done'] is True"
+
+out=$(cli runs 2>&1)
+has "runs lists the run"               "$out" "$RID"
+out=$(cli stop "$RID" 2>&1)
+has "stop leaves a finished agent alone" "$out" "left alone"
+
+# And it has to actually stop a running one, which nothing above proves: the
+# sabotage pass showed every stop assertion passing with the guard removed,
+# because every agent in them had already finished.
+out=$(env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" FAKE_CODEX_SLEEP=60 "$CLI" send slow "p" 2>&1)
+SRID=$(printf '%s' "$out" | sed -n '1s/^Run //p')
+SPID=$(env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+  "$CLI" collect "$SRID" --json 2>/dev/null | python3 -c "
+import json,sys
+print(json.load(sys.stdin)['agents'][0]['pid'] or '')")
+[ -n "$SPID" ] && ok "a slow agent is running with a pid" \
+  || bad "a slow agent is running with a pid" "no pid"
+out=$(cli stop "$SRID" 2>&1)
+has "stop reports stopping it"          "$out" "Stopped slow"
+has "and says the spend is not refunded" "$out" "not refunded"
+if [ -n "$SPID" ]; then
+  gone=no
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$SPID" 2>/dev/null || { gone=yes; break; }
+    sleep 0.3
+  done
+  [ "$gone" = yes ] && ok "and the process is really gone" \
+    || bad "and the process is really gone" "pid $SPID still alive"
+fi
+r=$(cli collect "$SRID" --json 2>/dev/null)
+jhas "a stopped agent does not read as done" "$r" "d['agents'][0]['state']!='done'"
+
+# report is the one place the CLI is deliberately not the tool: collect cuts a
+# report to REPORT_LIMIT because that answer goes into a model's context, and
+# report does not because this one goes into a pipe.
+BIG="$CLIHOME/runs/$RID/a/final.txt"
+python3 -c "
+import sys
+open(sys.argv[1], 'w').write('x' * (80 * 1024) + 'TAIL')" "$BIG"
+out=$(cli report a --run "$RID" 2>&1); rc=$?
+LEN=$(printf '%s' "$out" | wc -c | tr -d ' ')
+[ "$LEN" -gt 70000 ] && ok "report hands over the whole file" \
+  || bad "report hands over the whole file" "$LEN bytes"
+has "including its tail"               "$out" "TAIL"
+r=$(cli collect "$RID" --json 2>/dev/null)
+jhas "while collect still cuts it"     "$r" "any(a['report_truncated'] for a in d['agents'])"
+out=$(cli report ghost --run "$RID" 2>&1); rc=$?
+[ "$rc" -eq 1 ] && ok "an agent that is not there is an error" \
+  || bad "an agent that is not there is an error" "rc=$rc"
+hasnt "and not a traceback"            "$out" "Traceback"
+
+# A failing agent has to reach a script as a non-zero status, or no pipeline
+# built on this will ever notice one.
+out=$(env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" FAKE_CODEX_EXIT=7 "$CLI" send sad "p" --wait 30 2>&1); rc=$?
+[ "$rc" -eq 3 ] && ok "a run with a failed agent exits 3" \
+  || bad "a run with a failed agent exits 3" "rc=$rc out=${out:0:300}"
+has "and says which one failed"        "$out" "exit 7"
+
+out=$(cli follow-up a "once more" --run "$RID" --dry-run 2>&1)
+has "follow-up can be planned without spending" "$out" "nothing started"
+has "and resumes the recorded thread"  "$out" "resume"
+
+# An outside reviewer read this block and the CLI together and found that
+# almost nothing below was covered: the flags that decide what an agent may
+# write, the only path that gives per-agent settings, the resumed turn past
+# --dry-run, and every exit code that a script would branch on.
+echo "what the CLI itself adds, checked properly"
+
+out=$(cli send w "p" --writable --dry-run 2>&1)
+has "--writable reaches the argv"      "$out" "-s workspace-write"
+out=$(cli send ro "p" --dry-run 2>&1)
+has "and without it the agent is read-only" "$out" "-s read-only"
+out=$(cli send t "p" --worktree --dry-run 2>&1)
+has "--worktree reaches the argv"      "$out" "worktree"
+out=$(cli send ad "p" --writable --add-dir /tmp --dry-run 2>&1)
+has "--add-dir reaches the argv"       "$out" "/tmp"
+
+# --jobs-file is the only way to give one agent settings another does not
+# have, and it had no test at all.
+cat > "$WORK/jobs.json" <<'JSON'
+[{"name": "writer", "prompt": "write", "writable": true},
+ {"name": "reader", "prompt": "read"}]
+JSON
+out=$(cli send --jobs-file "$WORK/jobs.json" --dry-run 2>&1)
+has "a jobs file gives each agent its own settings" "$out" "-s workspace-write"
+has "and the other stays read-only"    "$out" "-s read-only"
+out=$(cli send --jobs-file "$WORK/jobs.json" --writable --dry-run 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "a flag that the file would override is refused" \
+  || bad "a flag that the file would override is refused" "rc=$rc"
+has "and it says which flag"           "$out" "--writable"
+out=$(cli send --jobs-file "$WORK/jobs.json" extra "p" --dry-run 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "so are pairs alongside a jobs file" \
+  || bad "so are pairs alongside a jobs file" "rc=$rc"
+
+# One JSON document on stdout or none: --json with --wait used to print the
+# human report and then the JSON, which no parser survives.
+r=$(cli send j1 "p" --json --wait 30 2>/dev/null)
+jhas "--json --wait is one parseable document" "$r" "d['run_id'].startswith('20')"
+jhas "with the wait already done"              "$r" "d['done'] is True"
+jhas "and what the dispatch did merged in"     "$r" "d['launched']==1"
+r=$(cli send j2 "p" --json --dry-run 2>/dev/null)
+jhas "--json --dry-run answers in JSON too"    "$r" "d['dry_run'] is True"
+out=$(cli send j3 "p" --json --wait 30 2>/dev/null | head -c 1)
+[ "$out" = "{" ] && ok "nothing but JSON reaches stdout" \
+  || bad "nothing but JSON reaches stdout" "first byte [$out]"
+
+# Exit codes a script branches on.
+out=$(cli runs --limit 0 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "--limit 0 is refused, not read as all of them" \
+  || bad "--limit 0 is refused, not read as all of them" "rc=$rc"
+out=$(cli send p0 "p" --parallel 0 --dry-run 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "--parallel 0 is refused, not dropped" \
+  || bad "--parallel 0 is refused, not dropped" "rc=$rc"
+out=$(cli collect "$RID" --names ghost 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "collect refuses a name the run has not got" \
+  || bad "collect refuses a name the run has not got" "rc=$rc"
+has "and lists the names it has"       "$out" "it has:"
+out=$(cli stop "$RID" --names ghost 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "and so does stop, which used to stop nothing quietly" \
+  || bad "and so does stop, which used to stop nothing quietly" "rc=$rc"
+out=$(cli send BAD "p" --dry-run 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "a rejected job is a usage error, not a traceback" \
+  || bad "a rejected job is a usage error, not a traceback" "rc=$rc"
+hasnt "and prints no traceback"        "$out" "Traceback"
+out=$(printf 'a\n' | cli send one - two - --dry-run 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok "a second - prompt is refused rather than left empty" \
+  || bad "a second - prompt is refused rather than left empty" "rc=$rc"
+# The exit code alone proved nothing here: an empty prompt is refused by
+# validate anyway, so this passed with the stdin guard removed. The message is
+# what says the CLI caught it, and said why.
+has "and says stdin is the reason"     "$out" "from stdin"
+
+# 3 means a FINISHED run with a failure. Returning it while agents are still
+# queued would have scripts stop collecting, and a queued agent only ever
+# starts inside collect.
+# This has to be built on disk, and the first version of it was not: it asked
+# the fake to sleep, so at collect time the failing agent was still running
+# and no agent was failed at all. The test passed with the guard removed.
+PRID="20991231-235957-bbbbbb"
+PDIR="$CLIHOME/runs/$PRID"; mkdir -p "$PDIR/bad" "$PDIR/slow"
+python3 - "$PDIR" <<'EOF'
+import json, os, sys, time
+d = sys.argv[1]
+json.dump({"run_id": os.path.basename(d), "names": ["bad", "slow"],
+           "max_parallel": 2, "created_at": time.time()},
+          open(os.path.join(d, "run.json"), "w"))
+# One agent finished badly...
+json.dump({"name": "bad", "mode": "exec", "cwd": "/tmp", "state": "running",
+           "pid": None, "started_at": time.time() - 5},
+          open(os.path.join(d, "bad", "meta.json"), "w"))
+open(os.path.join(d, "bad", "exit"), "w").write("9")
+open(os.path.join(d, "bad", "events.jsonl"), "w").write(
+    '{"type":"turn.failed","error":{"message":"no"}}\n')
+# ...while another has not finished at all. "starting" with a live event
+# stream needs no pid, so nothing here borrows one.
+json.dump({"name": "slow", "mode": "exec", "cwd": "/tmp", "state": "starting",
+           "pid": None, "started_at": time.time()},
+          open(os.path.join(d, "slow", "meta.json"), "w"))
+open(os.path.join(d, "slow", "events.jsonl"), "w").write('{"type":"turn.started"}\n')
+EOF
+r=$(cli collect "$PRID" --json 2>/dev/null)
+jhas "the run really does hold a failed agent" "$r" "any(a['state']=='failed' for a in d['agents'])"
+jhas "and one that has not finished"           "$r" "d['done'] is False"
+cli collect "$PRID" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && ok "a run that is not finished never exits 3" \
+  || bad "a run that is not finished never exits 3" "rc=$rc"
+
+# dispatch records a per-job start failure and carries on, so a run where
+# nothing started at all used to print "Started 0 of 1" and exit 0, and a
+# script would believe it had an agent out.
+if [ "$(id -u)" != "0" ]; then
+  mkdir -p "$WORK/locked"; chmod 000 "$WORK/locked"
+  out=$(cli send nope "p" --cwd "$WORK/locked" 2>&1); rc=$?
+  chmod 755 "$WORK/locked"
+  [ "$rc" -eq 1 ] && ok "a send that started nothing is a failure" \
+    || bad "a send that started nothing is a failure" "rc=$rc out=${out:0:200}"
+  has "and says where to look"           "$out" "nothing started"
+else
+  ok "a send that started nothing is a failure (skipped: running as root)"
+  ok "and says where to look (skipped: running as root)"
+fi
+
+# Nothing but the answer on stdout.
+out=$(cli 2>/dev/null); rc=$?
+[ -z "$out" ] && ok "no subcommand puts the help on stderr, not stdout" \
+  || bad "no subcommand puts the help on stderr, not stdout" "[${out:0:60}]"
+[ "$rc" -eq 2 ] && ok "and exits 2" || bad "and exits 2" "rc=$rc"
+cli report a --run "$RID" 2>"$WORK/pipe.err" | head -c 8 >/dev/null
+rc=${PIPESTATUS[0]}
+[ "$rc" -eq 0 ] && ok "a closed pipe is the reader's business, not an error" \
+  || bad "a closed pipe is the reader's business, not an error" "rc=$rc"
+[ ! -s "$WORK/pipe.err" ] && ok "and says nothing about it on stderr" \
+  || bad "and says nothing about it on stderr" "$(cat "$WORK/pipe.err")"
+
+# The one that cost real money if it was wrong: a pid in meta.json that now
+# belongs to somebody else. alive() calls such a process alive - it asks
+# whether the pid began BEFORE the recorded start, and a recycled pid began
+# after - so stop needs a positive identification of its own.
+STRANGER_RUN="20991231-235958-aaaaaa"
+SDIR="$CLIHOME/runs/$STRANGER_RUN"; mkdir -p "$SDIR/victim"
+# In its OWN process group, deliberately. stop() signals a whole group, so a
+# bystander started as a plain background job of this script would take the
+# suite down with it the moment the guard was removed - which it did, and
+# which is the clearest statement of why the guard is there.
+python3 -c "
+import subprocess, sys
+p = subprocess.Popen(['sleep', '45'], start_new_session=True)
+open(sys.argv[1], 'w').write(str(p.pid))" "$WORK/victim.pid"
+VICTIM=$(cat "$WORK/victim.pid")
+python3 - "$SDIR" "$VICTIM" <<'EOF'
+import json, os, sys, time
+d, pid = sys.argv[1], int(sys.argv[2])
+json.dump({"run_id": os.path.basename(d), "names": ["victim"],
+           "max_parallel": 1, "created_at": time.time()},
+          open(os.path.join(d, "run.json"), "w"))
+# Recorded as started two hours ago, with a pid that began a moment ago:
+# exactly what a reboot leaves behind.
+json.dump({"name": "victim", "mode": "exec", "cwd": "/tmp", "state": "running",
+           "pid": pid, "started_at": time.time() - 7200},
+          open(os.path.join(d, "victim", "meta.json"), "w"))
+open(os.path.join(d, "victim", "events.jsonl"), "w").write(
+    '{"type":"thread.started","thread_id":"01stranger"}\n')
+EOF
+r=$(cli collect "$STRANGER_RUN" --json 2>/dev/null)
+jhas "a stale pid still reads as running" "$r" "d['agents'][0]['state']=='running'"
+out=$(cli stop "$STRANGER_RUN" 2>&1); rc=$?
+has "stop refuses a pid it cannot identify" "$out" "NOT stopped"
+has "and says whose it is now"              "$out" "someone else's process"
+[ "$rc" -eq 1 ] && ok "and does not report success" \
+  || bad "and does not report success" "rc=$rc"
+if kill -0 "$VICTIM" 2>/dev/null; then
+  ok "and the stranger's process is untouched"
+else
+  bad "and the stranger's process is untouched" "pid $VICTIM was killed"
+fi
+kill "$VICTIM" 2>/dev/null
+
+# The resumed turn past --dry-run: the whole render path after the spend.
+out=$(cli follow-up a "once more" --run "$RID" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "a real follow-up is accepted" \
+  || bad "a real follow-up is accepted" "rc=$rc out=${out:0:200}"
+has "and reports the turn it became"   "$out" "a+2"
+has "and warns that resume has no sandbox" "$out" "no sandbox flag"
+r=$(cli collect "$RID" --json 2>/dev/null)
+jhas "the resumed turn joins the run"  "$r" "any(x['name']=='a+2' for x in d['agents'])"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

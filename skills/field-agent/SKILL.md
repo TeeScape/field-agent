@@ -26,6 +26,10 @@ task with the paths spelled out and the shape of the answer stated.
 | `collect` | read their reports, and start anything still queued |
 | `follow_up` | one more turn to an agent that already ran, keeping its context |
 
+The repository also ships `bin/field-agent`, a CLI over these same four functions. It is there
+for the user at a shell, not for you: call the tools. Shelling out to it would spend the same
+quota while hiding the result behind a subprocess, and its text is written for a person.
+
 ## Four things that will bite you
 
 - **Queued agents do not run by themselves.** Beyond `max_parallel` they wait, and they start

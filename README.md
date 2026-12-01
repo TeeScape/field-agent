@@ -1,7 +1,7 @@
 # field-agent
 
-**Send several Codex agents out on jobs and collect their reports.** A Claude Code plugin and
-MCP server: Claude starts up to six `codex exec` processes at once — each with its own brief,
+**Send several Codex agents out on jobs and collect their reports.** A Claude Code plugin,
+an MCP server, and a command you can type yourself: Claude starts up to six `codex exec` processes at once — each with its own brief,
 working directory and sandbox — and reads back what they found.
 
 Every agent runs on the **ChatGPT subscription you already pay for**. There is no API-key path
@@ -35,6 +35,13 @@ brew install --cask codex    # or: npm install -g @openai/codex
 codex login                  # choose ChatGPT, not an API key
 ```
 
+For the command-line front end, put the repository's `bin` on your `PATH` (nothing is
+installed, and it runs from a clone whether or not the plugin is installed):
+
+```bash
+export PATH="$PATH:/path/to/field-agent/bin"
+```
+
 ## The tools
 
 | tool | spends quota | what it does |
@@ -53,6 +60,56 @@ Sent 3 agents on the ChatGPT plan.
   audit-css      running  ~/work/web
   check-docs     queued
 ```
+
+## The same thing, typed
+
+`bin/field-agent` is the command-line front end. It is not a reimplementation: it imports the
+server and calls the same four functions behind the tools, so the queue, the state machine, the
+sandbox guard and the environment scrubbing have exactly one implementation and cannot drift
+apart. Nothing is needed to use it beyond what the plugin already needs.
+
+```bash
+field-agent doctor                      # the check_setup report
+field-agent send reviewer "read src/ and name the three worst bugs" --wait 180
+field-agent send a @brief-a.txt b @brief-b.txt --parallel 2
+field-agent collect --wait 120          # the latest run, draining its queue
+field-agent report reviewer             # that agent's whole answer, on stdout
+field-agent runs
+field-agent follow-up reviewer "now say which to fix first"
+field-agent stop
+```
+
+It differs from the tools in four deliberate ways:
+
+- **The wording is for a person.** The tool results are written to a model ("this spends the
+  user's quota", "do not start more"). Reusing those strings at a shell would address the
+  reader as a third party, so every subcommand renders its own text from the structured result.
+- **`report` does not truncate.** `collect` cuts a report at 64 KiB because its answer goes
+  into a model's context window. `field-agent report NAME` is going into a pipe, so it hands
+  over the file the agent actually wrote, whole.
+- **Exit codes, because scripts read them.** `0` did it, `1` refused or failed, `2` you typed
+  it wrong, `3` the run **finished** and at least one agent failed. Without the last one no
+  pipeline built on this would ever notice a failure — and `3` is terminal-only on purpose: the
+  first version returned it the moment any agent read as failed, which is worse than silence,
+  because queued agents only ever start inside `collect`, so a caller treating `3` as "stop
+  collecting" would abandon agents it had already paid for.
+- **A prompt can come from a file.** `@path` reads a file and `-` reads stdin. Both exist for
+  one reason: a prompt spelled out on the command line sits in this process's `argv`, where
+  every other process of the same user can read it. The MCP server has the same exposure one
+  step further down and it is recorded below; here you can avoid it.
+
+- **`stop` identifies the process before it signals one.** It is the only irreversible thing
+  here, so it is the only place that asks a positive question. See below.
+
+`--json` on `doctor`, `send`, `collect`, `follow-up`, `runs` and `stop` prints the same
+`structuredContent` the MCP tool returns, for feeding something else — exactly one JSON
+document and no prose, `--wait` included, where the wait's result and what the dispatch did
+come back merged into one object.
+
+What it does **not** have is a per-job flag soup: the shorthand applies every flag to every
+agent in the call, and anything finer takes `--jobs-file` with the same JSON the `dispatch`
+tool accepts. A half-flexible argv parser that silently applied `--writable` to the wrong
+agent would be worse than no shorthand at all.
 
 ## Three limits, stated rather than discovered
 
@@ -164,6 +221,22 @@ server now tracks the pids it started and reaps them without blocking, on every 
 and before every spawn. Only its own: a bare `waitpid(-1)` would race `check_setup`'s own
 `subprocess.run` and steal its status.
 
+**`stop` will not signal a pid it cannot positively identify.** The obvious implementation asks
+`runner.alive(pid, started_at)`, which is what everything else in field-agent asks, and it is
+wrong for this one job. `alive` rules a pid out when the process began *before* the recorded
+start — but a pid recycled after a reboot belongs to a process that began *after* it, which is
+the only way a stale pid can be live at all. So `alive` calls a stranger alive, `read_agent`
+goes on reporting the agent as `running` for twelve hours, and a `stop` built on that answer
+sends `SIGTERM` to an unrelated **process group**. That is not a theory: a `sleep` started now,
+with a `started_at` two hours old, passes `alive`, and the suite now holds that case with a real
+bystander process that has to survive it.
+
+So `stop` asks two positive questions instead, and treats anything it cannot answer as a no:
+the process must have begun within two minutes of the time we recorded starting it, and its
+command line must still name this agent's own directory (it does — the wrapper's `$0` is that
+directory's `exit` file). An agent in `starting` with no pid recorded yet is reported as not
+stopped, by name, rather than counted as already finished.
+
 ## The protocol end of it
 
 Worth stating because a stdio server is easy to get almost right:
@@ -232,7 +305,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-193 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+273 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a
@@ -259,6 +332,7 @@ turns two red.
 ```
 .claude-plugin/     plugin.json + marketplace.json (this repo is its own marketplace)
 mcp/                field-agent-server.py, and runner.py which builds argv and reads state
+bin/field-agent     the CLI, a front end over the very same functions
 commands/send.md    the /field-agent:send command
 skills/field-agent/ when to send an agent, and when not to
 tests/              the suite, and the free codex it runs against
