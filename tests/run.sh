@@ -5,7 +5,9 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SERVER="$ROOT/mcp/field-agent-server.py"
+export SERVER
 FAKE="$ROOT/tests/fake-codex"
+export FAKE
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/fa-work.XXXXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 pass=0; fail=0
@@ -26,6 +28,7 @@ print(bool($3))" 2>&1)
 
 INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
 HOMEDIR="$WORK/home"; mkdir -p "$HOMEDIR"
+export FIELD_AGENT_HOME="$HOMEDIR"
 CODEXHOME="$WORK/codex"; mkdir -p "$CODEXHOME"
 printf '{"auth_mode":"chatgpt","tokens":{}}' > "$CODEXHOME/auth.json"
 
@@ -355,6 +358,98 @@ jhas "and the extra turn finishes"          "$r" "any(a['name']=='broken+2' and 
 jhas "the run now lists it"                 "$r" "'broken+2' in [a['name'] for a in d['result']['structuredContent']['agents']]"
 r=$(cat "$HOMEDIR/runs"/*/broken+2/stderr.log 2>/dev/null)
 hasnt "its stdin was /dev/null too"         "$r" "FAKE-CODEX-STDIN-NOT-DEVNULL"
+
+echo
+echo "two servers racing on one run"
+# A dry run must not take a turn number the next real follow-up needs.
+LS_DRY=$(ls -d "$HOMEDIR/runs"/*/broken+2 2>/dev/null | wc -l | tr -d ' ')
+[ "$LS_DRY" = "1" ] && ok "a dry follow_up left the number free" || bad "a dry follow_up left the number free" "$LS_DRY dirs"
+[ -d "$(ls -d "$HOMEDIR/runs"/*/ | tail -1).dry-broken" ] && ok "writing its argv somewhere collect skips" \
+  || bad "writing its argv somewhere collect skips" "no .dry-broken"
+
+RUNDIR=$(ls -d "$HOMEDIR/runs"/*/ | tail -1)
+r=$(python3 - "$RUNDIR" <<'EOF'
+import json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath("tests")), ""))
+d = sys.argv[1].rstrip("/")
+src = open(os.path.join(os.path.dirname(d), "..", "nope"), "a") if False else None
+import importlib.util
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+run = {"dir": d, "names": json.load(open(os.path.join(d, "run.json")))["names"]}
+# Two servers reserve a follow-up turn for the same agent with the same view
+# of run.json. They must not land in the same directory.
+a, pa = fa.reserve_turn(dict(run), "broken")
+b, pb = fa.reserve_turn(dict(run), "broken")
+print(json.dumps({"distinct": a != b, "labels": [a, b]}))
+EOF
+)
+jhas "two reservations never collide"       "$r" "d['distinct'] is True"
+
+r=$(python3 - "$RUNDIR" <<'EOF'
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+d = sys.argv[1].rstrip("/")
+run = {"dir": d, "names": list(json.load(open(os.path.join(d, "run.json")))["names"])}
+# One server appends a name while another holds a stale list: neither name
+# may be lost, or collect stops seeing an agent that is spending quota.
+fa.add_name({"dir": d, "names": list(run["names"])}, "racer-one")
+fa.add_name({"dir": d, "names": list(run["names"])}, "racer-two")
+names = json.load(open(os.path.join(d, "run.json")))["names"]
+print(json.dumps({"both": "racer-one" in names and "racer-two" in names,
+                  "kept": all(n in names for n in run["names"])}))
+EOF
+)
+jhas "a concurrent append loses no name"    "$r" "d['both'] is True"
+jhas "and keeps the names already there"    "$r" "d['kept'] is True"
+
+r=$(python3 - "$WORK" <<'EOF'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+target = os.path.join(sys.argv[1], "atomic.json")
+fa.write_private(target, '{"a": 1}')
+# A write that fails part-way must leave the previous file intact, not a
+# truncated one: a run.json that no longer parses loses the whole run.
+try:
+    fa.write_private(target, 12345)   # fails inside the write, after the open
+except Exception:
+    pass
+leftovers = [n for n in os.listdir(sys.argv[1]) if n.startswith("atomic.json.tmp")]
+print(open(target).read(), len(leftovers))
+EOF
+)
+has  "a failed write leaves the old file"   "$r" '{"a": 1}'
+has  "and no temp file behind"              "$r" " 0"
+
+r=$(python3 - "$HOMEDIR" <<'EOF'
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+home = sys.argv[1]
+d = os.path.join(home, "runs", "20260101-000000-aaaaaa")
+os.makedirs(d, exist_ok=True)
+names = ["one", "two"]
+for n in names:
+    os.makedirs(os.path.join(d, n), exist_ok=True)
+    fa.write_private(os.path.join(d, n, "meta.json"),
+                     json.dumps({"name": n, "state": "queued", "pid": None, "cwd": d}))
+    fa.write_private(os.path.join(d, n, "argv.json"),
+                     json.dumps({"argv": [os.environ["FAKE"], "exec", "--json", "--", "hi"]}))
+fa.write_private(os.path.join(d, "run.json"),
+                 json.dumps({"run_id": "20260101-000000-aaaaaa", "names": names,
+                             "max_parallel": 1, "created_at": time.time()}))
+run = fa.load_run("20260101-000000-aaaaaa")
+# Another drain already claimed "one" and is running it. The slot is taken,
+# so this drain must start nothing - not read the lost claim as a free slot
+# and launch "two" above max_parallel.
+fa.claim(os.path.join(d, "one"))
+started = fa.drain(run, fa.agents_of(run), os.environ["FAKE"])
+print(json.dumps({"started": started}))
+EOF
+)
+jhas "a lost claim still occupies a slot"   "$r" "d['started']==[]"
 
 echo
 echo "check_setup"

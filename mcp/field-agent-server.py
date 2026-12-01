@@ -19,6 +19,8 @@ stdio rules obeyed: stdout carries nothing but one JSON-RPC message per line;
 logging goes to stderr.
 """
 
+import contextlib
+import fcntl
 import io
 import json
 import os
@@ -62,9 +64,100 @@ def private_dir(path):
 
 
 def write_private(path, text):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    """Replace the file, never truncate it in place.
+
+    run.json and meta.json are read by other processes and by the next
+    session. A server killed in the middle of O_TRUNC + write left a
+    half-written file behind, and a run.json that no longer parses loses every
+    agent in the run while they are still spending quota. os.replace is atomic
+    on the same filesystem, so a reader sees either the old file or the new
+    one.
+    """
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def run_lock(d):
+    """Serialise read-modify-write of one run's run.json.
+
+    Two servers can share FIELD_AGENT_HOME - two sessions, or one session and
+    a restart. Both appending a follow-up name to the list they each read
+    meant the second write dropped the first agent's name, and an agent whose
+    name is not in run.json is invisible to collect while it runs.
+
+    flock is released by the kernel when the holder dies, so a server killed
+    mid-update does not wedge the run.
+    """
+    fd = os.open(os.path.join(d, "run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def add_name(run, name):
+    """Append one agent name to run.json, keeping names another process added."""
+    path = os.path.join(run["dir"], "run.json")
+    with run_lock(run["dir"]):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                info = json.load(fh)
+        except Exception:
+            info = {k: v for k, v in run.items() if k != "dir"}
+        names = [n for n in info.get("names") or [] if isinstance(n, str)]
+        if name not in names:
+            names.append(name)
+        info["names"] = names
+        write_private(path, json.dumps(info, indent=1))
+    run["names"] = names
+    return names
+
+
+def reserve_turn(run, name):
+    """Pick the next free turn directory for a follow-up, atomically.
+
+    The turn number used to come from counting names in run.json. Two servers
+    reading the same run.json both chose +2, both spawned into the same
+    directory, and the second codex overwrote the first one's events, exit
+    code and report - two allowances spent, one answer.
+
+    mkdir without exist_ok is the whole guard: whoever creates the directory
+    owns that turn.
+    """
+    with run_lock(run["dir"]):
+        taken = set(n for n in run.get("names") or [] if isinstance(n, str))
+        turn = 2
+        while True:
+            label = "%s+%d" % (name, turn)
+            path = os.path.join(run["dir"], label)
+            if label not in taken:
+                try:
+                    os.mkdir(path, 0o700)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        os.chmod(path, 0o700)
+                    except OSError:
+                        pass
+                    return label, path
+            turn += 1
+            if turn > 200:
+                raise RuntimeError("%s already has 200 follow-up turns" % name)
 
 
 def log(msg):
@@ -226,8 +319,14 @@ def drain(run, agents, binary):
         if a["state"] != "queued":
             continue
         try:
-            if start_job(run, a["name"], binary):
+            pid = start_job(run, a["name"], binary)
+            if pid:
                 started.append(a["name"])
+                running += 1
+            else:
+                # Another drain claimed it and is running it right now. Not
+                # counting it left this drain believing a slot was free, so
+                # two collects racing started max_parallel agents each.
                 running += 1
         except Exception as exc:
             # Writing this into the job is the whole point: stderr goes
@@ -598,11 +697,15 @@ def tool_follow_up(args):
     dry = bool(args.get("dry_run"))
     binary = codex_bin() if dry else require_ready()
     binary = binary or "codex"
-    # Count the turns the RUN knows about, not directories on disk: a dry run
-    # leaves a directory behind (its schema file has to be real) and must not
-    # make the next real follow-up skip a number.
-    turn = len([n for n in run["names"] if n.startswith(name + "+")]) + 2
-    job_dir = private_dir(os.path.join(run["dir"], "%s+%d" % (name, turn)))
+    if dry:
+        # A dry run spawns nothing, so it must not reserve a turn number: the
+        # schema and argv files have to be real, but they go in a hidden
+        # directory that collect skips, and the next real follow-up still gets
+        # the next number.
+        label = "%s+dry" % name
+        job_dir = private_dir(os.path.join(run["dir"], ".dry-" + name))
+    else:
+        label, job_dir = reserve_turn(run, name)
     job = {"name": name, "prompt": prompt, "schema": args.get("schema"),
            "model": args.get("model")}
     if job["schema"]:
@@ -613,27 +716,34 @@ def tool_follow_up(args):
                                    thread_id=previous["thread_id"])
     write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
     cwd = previous["cwd"] or run["dir"]
-    write_meta(job_dir, {"name": "%s+%d" % (name, turn), "mode": "resume", "cwd": cwd,
+    write_meta(job_dir, {"name": label, "mode": "resume", "cwd": cwd,
                          "sandbox": None, "schema": bool(job["schema"]),
                          "state": "queued", "pid": None, "queued_at": time.time()})
     if dry:
         return {"content": [{"type": "text", "text": "Dry run, nothing started:\n  " + " ".join(argv)}],
                 "structuredContent": {"run_id": run_id, "argv": argv, "dry_run": True}}
 
-    pid = runner.spawn(argv, job_dir, cwd)
+    # The name goes in, and the job is marked as starting, BEFORE the spawn.
+    # A server killed between spawn and the pid write used to leave a
+    # directory that still read "queued" with a live codex child inside it:
+    # the next collect would start a second one. Claimed and recorded first,
+    # the worst case is an agent reported as failed that did some work, which
+    # is the honest answer rather than a second allowance.
+    add_name(run, label)
+    claim(job_dir)
     meta_path = os.path.join(job_dir, "meta.json")
     with open(meta_path, "r", encoding="utf-8") as fh:
         meta = json.load(fh)
+    meta.update({"state": "starting", "started_at": time.time()})
+    write_meta(job_dir, meta)
+    pid = runner.spawn(argv, job_dir, cwd)
     meta.update({"pid": pid, "state": "running", "started_at": time.time()})
     write_meta(job_dir, meta)
-    run["names"].append("%s+%d" % (name, turn))
-    write_private(os.path.join(run["dir"], "run.json"),
-                  json.dumps({k: v for k, v in run.items() if k != "dir"}, indent=1))
     return {"content": [{"type": "text", "text":
-                         "Resumed %s as %s+%d (thread %s). It is spending quota now; collect to "
+                         "Resumed %s as %s (thread %s). It is spending quota now; collect to "
                          "read the answer.\nNote: a resumed turn carries no sandbox flag - codex "
-                         "exec resume does not accept one." % (name, name, turn, previous["thread_id"])}],
-            "structuredContent": {"run_id": run_id, "name": "%s+%d" % (name, turn),
+                         "exec resume does not accept one." % (name, label, previous["thread_id"])}],
+            "structuredContent": {"run_id": run_id, "name": label,
                                   "thread_id": previous["thread_id"], "pid": pid}}
 
 
