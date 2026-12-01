@@ -368,9 +368,19 @@ def strict_schema(node):
     out = {k: strict_schema(v) for k, v in node.items()}
     if out.get("type") == "object" or "properties" in out:
         props = out.get("properties")
-        if isinstance(props, dict):
-            out["additionalProperties"] = False
-            out["required"] = list(props.keys())
+        if not isinstance(props, dict) or not props:
+            # {"type": "object"} with nothing in it was the suite's own
+            # example, and it came out of here unchanged: no
+            # additionalProperties, no required, because there were no
+            # properties to list. The API then rejects it AFTER the agent is
+            # running, which is the one failure mode this whole function
+            # exists to prevent. Refuse it here, where nothing has been spent.
+            raise Invalid(
+                "an object in the schema has no properties, so there is nothing for the agent "
+                "to fill in and the API will reject it. Name the fields you want: "
+                '{"type": "object", "properties": {"verdict": {"type": "string"}}}')
+        out["additionalProperties"] = False
+        out["required"] = list(props.keys())
     return out
 
 

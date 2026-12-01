@@ -115,6 +115,11 @@ constant for the server's lifetime, so two dispatches inside one second produced
 second overwrote the first's `run.json` and its agents became invisible while still spending
 quota. Both of these are now things the test suite goes red about.
 
+**An object in a `schema` must name its fields.** `{"type": "object"}` with nothing in it was
+this suite's own example and came out of the strictener unchanged — nothing to list, so no
+`additionalProperties` and no `required`. The API rejects that *after* the agent is running,
+which is the one failure the strictener exists to prevent, so it is refused here instead.
+
 **A `schema` is made strict before it is sent.** The API rejects any object that does not set
 `additionalProperties: false`, at every level including nested ones — and it rejects it *after*
 the agent is running, so the allowance is already gone. Three real agents died that way on the
@@ -227,8 +232,15 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-177 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+193 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
+The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
+clap does, answers `--version`, and records the thread id a resume was given — before that, a
+live test passed just as happily if field-agent had sent the wrong subcommand or resumed
+nothing. What the fake still cannot tell you is whether real codex honours the sandbox, the
+worktree or the provider flags; those are read off the real CLI's own behaviour, not proved
+here.
+
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.
 

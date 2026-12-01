@@ -16,15 +16,65 @@ sys.exit(0 if stat.S_ISCHR(a.st_mode) and a.st_rdev==b.st_rdev else 1)' 2>/dev/n
   echo "FAKE-CODEX-STDIN-NOT-DEVNULL" >&2
   exit 97
 fi
-printf '%s\n' "$@" > "${FAKE_CODEX_ARGV:-/dev/null}"
+# NUL-separated, not newline: an argument may contain a newline, and a
+# line-based recorder turned one argument into two for the comparison.
+printf '%s\0' "$@" > "${FAKE_CODEX_ARGV:-/dev/null}"
 
-out=""; want_json=0
+# It used to accept any subcommand and any option, so a live test still passed
+# when field-agent sent the wrong one: the only thing that had to be right was
+# --json and -o. Be a CLI about it. clap exits 2 on a usage error, before any
+# model call, which is the behaviour being stood in for.
+sub1="${1:-}"; sub2="${2:-}"
+if [ "$sub1" = "--version" ]; then
+  # A real version line, because check_setup's readiness now means this ran.
+  # It printed nothing before, and nothing asserted that it had.
+  echo "codex-cli 0.0.0-fake"
+  exit 0
+fi
+if [ "$sub1" != "exec" ]; then
+  echo "FAKE-CODEX-UNKNOWN-SUBCOMMAND: $sub1" >&2
+  exit 2
+fi
+case "$sub2" in
+  review|resume|-*|"") : ;;
+  *) echo "FAKE-CODEX-UNKNOWN-SUBCOMMAND: $sub1 $sub2" >&2; exit 2 ;;
+esac
+
+out=""; want_json=0; mode="exec"; thread_arg=""; positional=0; prompt=""
+[ "$sub2" = "review" ] && mode="review"
+[ "$sub2" = "resume" ] && mode="resume"
 prev=""
 for a in "$@"; do
+  if [ "$positional" = "1" ]; then
+    [ -z "$prompt" ] && prompt="$a"
+    prev="$a"; continue
+  fi
+  if [ "$a" = "--" ]; then positional=1; prev="$a"; continue; fi
   [ "$prev" = "-o" ] && out="$a"
   [ "$a" = "--json" ] && want_json=1
+  case "$prev" in
+    -o|-s|-m|--add-dir|--output-schema|--base|--commit|--title)
+      # the value of the option before it, whatever it looks like
+      prev="$a"; continue ;;
+  esac
+  case "$a" in
+    exec|review|resume) : ;;
+    --json|--skip-git-repo-check|--ignore-user-config|--uncommitted|--worktree) : ;;
+    -o|-s|-m|--add-dir|--output-schema|--base|--commit|--title) : ;;
+    -*) # not a flag field-agent is supposed to be able to send
+        echo "FAKE-CODEX-UNKNOWN-FLAG: $a" >&2
+        exit 2 ;;
+    *)  # a bare positional before the `--`: for resume, that is the thread id
+        if [ "$mode" = "resume" ] && [ -z "$thread_arg" ]; then thread_arg="$a"; fi ;;
+  esac
   prev="$a"
 done
+# resume takes the thread id as its first positional. Report what it got, so a
+# test can insist the captured id is the one that came back from the first turn.
+if [ "$mode" = "resume" ]; then
+  printf '%s' "$thread_arg" > "${FAKE_CODEX_RESUMED:-/dev/null}"
+fi
+printf '%s' "$prompt" > "${FAKE_CODEX_PROMPT:-/dev/null}"
 
 [ -n "${FAKE_CODEX_SLEEP:-}" ] && sleep "$FAKE_CODEX_SLEEP"
 
@@ -40,5 +90,10 @@ if [ "$want_json" = "1" ]; then
   fi
 fi
 echo "a fake agent ran" >&2
-[ -n "$out" ] && printf '%s' "${FAKE_CODEX_REPORT:-all clear}" > "$out"
+if [ -n "$out" ]; then
+  # 0600 like everything else here: the spawn gives the child umask 077, and a
+  # test checks that this file lands private too.
+  : > "$out"; chmod 600 "$out" 2>/dev/null
+  printf '%s' "${FAKE_CODEX_REPORT:-all clear}" > "$out"
+fi
 exit "${FAKE_CODEX_EXIT:-0}"
