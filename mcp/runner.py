@@ -201,6 +201,36 @@ def plan_env():
     return env
 
 
+# Every pid this process started with spawn(), until it has been waited for.
+# A child that finishes stays a zombie until its parent waits: the server reads
+# the exit code out of the `exit` file and never needed the status, so nothing
+# ever did, and a long session accumulated one defunct process per agent. They
+# also keep their pids allocated, which `ps -p` still answers for - so a zombie
+# reads as a live process to anything that asks that way.
+_OURS = set()
+
+
+def reap():
+    """Wait for any of OUR finished children, and return how many were still
+    waiting to be waited for. Never blocks, never waits for a child we did not
+    start - a bare waitpid(-1) would race subprocess.run's own wait in
+    check_setup and steal its status."""
+    reaped = 0
+    for pid in list(_OURS):
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            # Already reaped - subprocess's own _active cleanup gets there
+            # first whenever the server happens to start another process -
+            # or never ours after an exec. Either way, stop tracking it.
+            _OURS.discard(pid)
+            continue
+        if done:
+            _OURS.discard(pid)
+            reaped += 1
+    return reaped
+
+
 def spawn(argv, job_dir, cwd):
     """Start one agent, detached enough to outlive this tool call.
 
@@ -230,6 +260,11 @@ def spawn(argv, job_dir, cwd):
     finally:
         events.close()
         errlog.close()
+    # Agents from earlier in this server's life may have finished by now.
+    # Before adding this one, so a child that exits during this call is left
+    # for the next reap() rather than looked for before it can have finished.
+    reap()
+    _OURS.add(proc.pid)
     return proc.pid
 
 

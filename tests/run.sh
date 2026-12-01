@@ -564,6 +564,44 @@ has  "with a model in config it names that model" "$r2" "gpt-6.2-astra"
 has  "and warns the plan covers only some names"  "$r2" "is not supported when using Codex"
 rm -f "$CFGMODEL"
 
+echo "a finished agent does not stay a zombie"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>&1
+import errno, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+
+job = os.path.join(os.environ["FIELD_AGENT_HOME"], "reap-probe")
+os.makedirs(job, exist_ok=True)
+argv = [os.environ["FAKE"], "exec", "--skip-git-repo-check", "--json",
+        "-o", os.path.join(job, "final.txt"), "--ignore-user-config",
+        "-s", "read-only", "--", "say ok"]
+pid = runner.spawn(argv, job, job)
+
+# Nothing here may start another process while we wait: subprocess's own
+# _active cleanup runs on every new Popen and would reap the child for us,
+# which is exactly the accident that hid this for three versions.
+for _ in range(200):
+    if os.path.exists(os.path.join(job, "exit")):
+        break
+    time.sleep(0.05)
+time.sleep(0.3)
+
+reaped = runner.reap()
+# A child that was already waited for cannot be waited for again; ECHILD here
+# is the proof that reap() - not the interpreter, not luck - collected it.
+try:
+    os.waitpid(pid, os.WNOHANG)
+    again = "still waitable"
+except OSError as exc:
+    again = errno.errorcode.get(exc.errno, str(exc.errno))
+print(json.dumps({"reaped": reaped, "again": again,
+                  "tracked": len(runner._OURS)}))
+EOF
+)
+jhas "reap() collects the finished child"    "$r" "d['reaped']==1"
+jhas "and it cannot be waited for twice"     "$r" "d['again']=='ECHILD'"
+jhas "and the pid is no longer tracked"      "$r" "d['tracked']==0"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

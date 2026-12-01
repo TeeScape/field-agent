@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.2.3"
+SERVER_VERSION = "0.2.4"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -643,6 +643,9 @@ def tool_collect(args):
 
     deadline = time.time() + wait
     while True:
+        # An agent that finished is still a zombie until someone waits for it,
+        # and collect is the one place that is here while agents are ending.
+        runner.reap()
         # Re-read the run each poll. A collect that waits holds a name list
         # from the moment it started, so a follow-up another server added
         # while it waited was invisible and the wait could return "everything

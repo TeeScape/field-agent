@@ -111,6 +111,13 @@ true, the file was empty — while `Invalid schema for response_format` lay unre
 call that started it and nobody is left to `wait()` for it. The wrapper passes argv through
 untouched, so a prompt full of quotes is not a quoting problem.
 
+**But something still has to `wait()`.** Reading the exit code out of a file meant nothing ever
+did, and a finished child stays a zombie until its parent waits for it — one defunct process per
+agent, for the life of the server, each holding its pid, which `ps -p` keeps answering for. The
+server now tracks the pids it started and reaps them without blocking, on every `collect` poll
+and before every spawn. Only its own: a bare `waitpid(-1)` would race `check_setup`'s own
+`subprocess.run` and steal its status.
+
 ## State
 
 Runs live in `~/.field-agent/runs/<run_id>/<agent>/` — the exact argv, the event stream, stderr,
@@ -159,7 +166,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-114 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+117 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.
