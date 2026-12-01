@@ -43,6 +43,9 @@ STALE_AFTER = 12 * 3600      # a "running" agent older than this with no exit is
 # claimed it is assumed gone. It covers one spawn, not one turn.
 HANDOVER = 120
 REPORT_LIMIT = 64 * 1024     # of an agent's report, into a tool result
+# A ceiling on any single read off disk. meta.json and argv.json are small;
+# this is here so a file that is not cannot take the server with it.
+MAX_FILE_READ = 4 * 1024 * 1024
 
 
 def check_flags(argv):
@@ -385,6 +388,8 @@ def read_events(path):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
+                if len(line) > MAX_FILE_READ:
+                    continue          # one line is one event; this is not one
                 line = line.strip()
                 if not line:
                     continue
@@ -429,10 +434,36 @@ def read_agent(job_dir):
     thing testable without codex and recoverable after a restart.
     """
     def slurp(name, limit=None):
+        """The file, or its last `limit` BYTES.
+
+        It used to read the whole file and then slice characters off the end,
+        which is two problems in one line: a 2 GB stderr log was read into
+        memory to return 64 KB of it, and the limit was compared in bytes
+        against a slice taken in characters, so the truncation flag and the
+        cut disagreed on any non-ASCII report. Seek instead, and stay in bytes.
+        """
+        path = os.path.join(job_dir, name)
         try:
-            with open(os.path.join(job_dir, name), "r", encoding="utf-8", errors="replace") as fh:
-                data = fh.read()
-            return data[-limit:] if limit else data
+            with open(path, "rb") as fh:
+                if limit:
+                    try:
+                        size = os.fstat(fh.fileno()).st_size
+                        if size > limit:
+                            fh.seek(size - limit)
+                    except OSError:
+                        pass
+                    raw = fh.read(limit)
+                else:
+                    raw = fh.read(MAX_FILE_READ + 1)
+                    if len(raw) > MAX_FILE_READ:
+                        raw = raw[:MAX_FILE_READ]
+            text = raw.decode("utf-8", "replace")
+            if limit:
+                # Seeking to size-limit can land inside a character. Dropping
+                # the replacement marks it leaves keeps the returned text at
+                # or under the limit in the unit the limit is written in.
+                text = text.lstrip("\ufffd")
+            return text
         except OSError:
             return None
 

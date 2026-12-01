@@ -877,6 +877,66 @@ jhas "stderr too"                              "$r" "d['stderr.log']=='0o600'"
 jhas "the exit file the wrapper writes"        "$r" "d['exit']=='0o600'"
 jhas "and the report codex writes"             "$r" "d['final.txt']=='0o600'"
 
+echo "the protocol envelope is checked before anything runs"
+r=$(rpc "$INIT" '{"jsonrpc":"1.0","id":3,"method":"ping"}' | tail -1)
+jhas "a wrong jsonrpc version is refused"      "$r" "d['error']['code']==-32600"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}' | tail -1)
+jhas "an object id is not an id"               "$r" "d['error']['code']==-32600"
+jhas "and is never echoed back"                "$r" "d['id'] is None"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":null,"method":"ping"}' | tail -1)
+jhas "an explicit null id is malformed"        "$r" "d['error']['code']==-32600"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","method":"ping"}' | tail -1)
+jhas "a real notification gets no reply"       "$r" "d['id']==1"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":["collect"]}}' | tail -1)
+jhas "a tool name that is a list is -32602"    "$r" "d['error']['code']==-32602"
+r=$(printf '%s\n' '{"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "initialize without a version is refused" "$r" "d['error']['code']==-32602"
+r=$(rpc "$INIT" "$INIT" | tail -1)
+jhas "and a second handshake is refused"       "$r" "d['error']['code']==-32600"
+r=$(printf 'not json at all\n' | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" \
+      FIELD_AGENT_CODEX_BIN="$FAKE" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "a line that is not JSON is -32700"       "$r" "d['error']['code']==-32700"
+r=$(printf '{"jsonrpc":"2.0","id":NaN,"method":"ping"}\n' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "a bare NaN id is a parse error"          "$r" "d['error']['code']==-32700"
+hasnt "and NaN never reaches the client"       "$r" "NaN"
+r=$(printf '{"jsonrpc":"2.0","id":"\xff\xfe","method":"ping"}\n' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "a frame that is not UTF-8 is -32700"     "$r" "d['error']['code']==-32700"
+jhas "not a success for a mangled id"          "$r" "'result' not in d"
+r=$(python3 -c "
+import sys
+sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\",\"pad\":\"' + 'x'*9000000 + '\"}')
+sys.stdout.write(chr(10))" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "an oversized frame is refused"           "$r" "d['error']['code']==-32600"
+has  "and says what the limit is"              "$r" "limit"
+
+echo "a report is cut in bytes, like its limit"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import json, os, sys
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+job = os.path.join(os.environ["FIELD_AGENT_HOME"], "bigreport")
+os.makedirs(job, exist_ok=True)
+json.dump({"name": "bigreport", "state": "queued"}, open(os.path.join(job, "meta.json"), "w"))
+open(os.path.join(job, "exit"), "w").write("0")
+# Multi-byte, so a slice in characters and a limit in bytes cannot agree.
+with open(os.path.join(job, "final.txt"), "wb") as fh:
+    fh.write(("ก" * (runner.REPORT_LIMIT)).encode("utf-8"))
+a = runner.read_agent(job)
+print(json.dumps({"bytes": len(a["report"].encode("utf-8")),
+                  "truncated": a["report_truncated"]}))
+EOF
+)
+jhas "the report is at most the limit"         "$r" "d['bytes']<=65536"
+jhas "and it says it was truncated"            "$r" "d['truncated'] is True"
+
 echo "a misspelled argument is refused, not ignored"
 r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"collect","arguments":{"wait_s":30}}}' | tail -1)
 jhas "a near-miss argument name is an error"  "$r" "d['error']['code']==-32602"

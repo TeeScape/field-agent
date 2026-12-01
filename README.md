@@ -159,6 +159,26 @@ server now tracks the pids it started and reaps them without blocking, on every 
 and before every spawn. Only its own: a bare `waitpid(-1)` would race `check_setup`'s own
 `subprocess.run` and steal its status.
 
+## The protocol end of it
+
+Worth stating because a stdio server is easy to get almost right:
+
+- stdin is **UTF-8 or a parse error**. A bad byte used to kill the server; the fix for that was
+  `errors="replace"`, which went too far the other way — a mangled byte inside an id became
+  U+FFFD and got a *success* response, as if the client had sent that.
+- one line is one frame, with a ceiling on it, refused before it is parsed
+- `NaN` and `Infinity` are valid to Python's JSON parser and invalid JSON to everyone else. An
+  id containing one produced an error response that itself contained a bare `NaN`.
+- an id is a string or a number. An object or an array is not one, and is never echoed back,
+  including from the encoder's own fallback path.
+- a notification is a message with **no** id. An explicit `"id": null` is malformed, and
+  treating the two the same meant a client that sent one got silence and no reason.
+- `jsonrpc` must be `"2.0"`; `initialize` needs a protocol version and a client name, and a
+  second handshake on one connection is refused
+- `-32602` for a bad argument, including a tool name that is not a string — that one used to
+  raise on an unhashable dict key and come back as `-32603`, a server fault for a caller's
+  mistake. `isError: true` stays for a tool that ran and could not do the job.
+
 ## State
 
 Runs live in `~/.field-agent/runs/<run_id>/<agent>/` — the exact argv, the event stream, stderr,
@@ -207,7 +227,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-160 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+177 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.

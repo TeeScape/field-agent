@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.3.2"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -1001,20 +1001,76 @@ HANDLERS = {"check_setup": tool_check_setup, "dispatch": tool_dispatch,
             "collect": tool_collect, "follow_up": tool_follow_up}
 
 
+# One line of stdio is one JSON-RPC frame. The ceiling is generous for a
+# prompt and small enough that a stream with no newline in it cannot grow
+# without bound before anything looks at it.
+MAX_FRAME = 8 * 1024 * 1024
+
+
+def _reject_json_constant(name):
+    raise ValueError("%s is not valid JSON" % name)
+
+
+def valid_id(value):
+    """True for an id this server may echo.
+
+    JSON-RPC allows a string or a number. An object or an array is not an id,
+    and echoing one back - which this did - puts caller-supplied structure
+    into a response field. Booleans are numbers to isinstance, so they are
+    named out.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return True
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return value == value and value not in (float("inf"), float("-inf"))
+    return False
+
+
+STATE = {"initialized": False}
+
+
 def handle(message):
     if not isinstance(message, dict):
         return {"jsonrpc": "2.0", "id": None,
                 "error": {"code": -32600, "message": "Invalid Request: expected an object"}}
     method = message.get("method")
+    has_id = "id" in message
     msg_id = message.get("id")
     params = message.get("params")
+
+    # A notification is a message with NO id. An explicit "id": null is a
+    # malformed request, and treating the two the same meant a client that
+    # sent one got silence and no idea why.
+    if has_id and not valid_id(msg_id):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600,
+                          "message": "Invalid Request: id must be a string or a number, not %s"
+                                     % type(msg_id).__name__}}
+    if message.get("jsonrpc") != "2.0":
+        if not has_id:
+            return None
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32600,
+                          "message": "Invalid Request: jsonrpc must be \"2.0\", not %r"
+                                     % (message.get("jsonrpc"),)}}
+    if not isinstance(method, str):
+        if not has_id:
+            return None
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32600, "message": "Invalid Request: method must be a string"}}
     if params is not None and not isinstance(params, dict):
-        if msg_id is None:
+        if not has_id:
             return None
         return {"jsonrpc": "2.0", "id": msg_id,
                 "error": {"code": -32602, "message": "Invalid params: expected an object"}}
     params = params or {}
-    if msg_id is None:
+    if not has_id:
+        if method == "notifications/initialized":
+            STATE["initialized"] = True
         return None
 
     def ok(result):
@@ -1025,6 +1081,20 @@ def handle(message):
 
     if method == "initialize":
         asked = params.get("protocolVersion")
+        if not isinstance(asked, str) or not asked:
+            return fail(-32602, "initialize needs a protocolVersion string. This server speaks: "
+                                + ", ".join(SUPPORTED_PROTOCOLS))
+        client = params.get("clientInfo")
+        if not isinstance(client, dict) or not isinstance(client.get("name"), str):
+            return fail(-32602, "initialize needs clientInfo with a name.")
+        if params.get("capabilities") is not None and not isinstance(params["capabilities"], dict):
+            return fail(-32602, "initialize's capabilities must be an object.")
+        if STATE["initialized"]:
+            # One connection, one handshake. Accepting a second one silently
+            # meant a client could renegotiate the protocol version mid-session
+            # and nothing here would notice which one was in force.
+            return fail(-32600, "this connection is already initialized.")
+        STATE["initialized"] = True
         return ok({
             "protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL,
             "capabilities": {"tools": {"listChanged": False}},
@@ -1038,20 +1108,27 @@ def handle(message):
     if method == "tools/list":
         return ok({"tools": TOOLS})
     if method == "tools/call":
-        handler = HANDLERS.get(params.get("name"))
+        asked_name = params.get("name")
+        if not isinstance(asked_name, str):
+            # A list here used to reach HANDLERS.get, raise TypeError on the
+            # unhashable key and come back as -32603: a server fault for what
+            # is plainly a bad argument.
+            return fail(-32602, "tools/call needs a tool name as a string, not %s"
+                                % type(asked_name).__name__)
+        handler = HANDLERS.get(asked_name)
         if handler is None:
-            return fail(-32602, "Unknown tool: %s" % params.get("name"))
+            return fail(-32602, "Unknown tool: %s" % asked_name)
         args = params.get("arguments") or {}
         # Every schema says additionalProperties:false, but nothing enforced it,
         # and a misspelled key is not a harmless key: `wait_s` instead of
         # `wait_seconds` read as "do not wait", so collect answered "still
         # running" the instant it was called and looked like a tool that
         # ignores its own argument. Refuse it by name instead.
-        bad = unknown_args(params.get("name"), args)
+        bad = unknown_args(asked_name, args)
         if bad:
             return fail(-32602, "%s takes no argument %s. It takes: %s" % (
-                params.get("name"), ", ".join(repr(b) for b in bad),
-                ", ".join(sorted(schema_of(params.get("name")).get("properties") or {})) or "nothing"))
+                asked_name, ", ".join(repr(b) for b in bad),
+                ", ".join(sorted(schema_of(asked_name).get("properties") or {})) or "nothing"))
         try:
             return ok(handler(args))
         except Exception as exc:
@@ -1064,43 +1141,71 @@ def main():
     private_dir(HOME)
     private_dir(RUNS)
     log("started; state in %s" % HOME)
+    # Bytes, decoded here, one frame at a time.
+    #
     # A single non-UTF-8 byte used to raise UnicodeDecodeError out of the for
-    # loop itself, past every try, and the server died. A bad byte is a parse
-    # error, not a fatal one.
+    # loop itself, past every try, and the server died; the fix for that was
+    # errors="replace", which went too far the other way - a bad byte inside
+    # an id became U+FFFD and got a success response, as if the client had
+    # sent that. The transport is UTF-8, so an undecodable frame is a parse
+    # error: say so and keep the connection.
+    source = sys.stdin.buffer
     try:
-        sys.stdin.reconfigure(errors="replace")
-        source = sys.stdin
+        out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                               errors="strict", newline="\n", write_through=True)
     except Exception:
-        source = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
-    for line in source:
-        line = line.strip()
+        out = sys.stdout
+
+    def emit(obj):
+        out.write(json.dumps(obj, allow_nan=False) + "\n")
+        out.flush()
+
+    for raw in source:
+        if len(raw) > MAX_FRAME:
+            # Refusing the frame is the point: it has already been buffered by
+            # readline, and parsing it would be the expensive half.
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600,
+                            "message": "Invalid Request: frame of %d bytes is over the %d-byte "
+                                       "limit" % (len(raw), MAX_FRAME)}})
+            continue
+        try:
+            line = raw.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": "Parse error: not UTF-8 (%s)" % exc}})
+            continue
         if not line:
             continue
         try:
-            message = json.loads(line)
+            # NaN and Infinity are valid to Python's parser and invalid JSON to
+            # everyone else. Accepting one in an id meant the error response
+            # echoing it was itself invalid JSON.
+            message = json.loads(line, parse_constant=_reject_json_constant)
         except Exception:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
-                             "error": {"code": -32700, "message": "Parse error"}}) + "\n")
-            sys.stdout.flush()
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": "Parse error"}})
             continue
         try:
             response = handle(message)
         except Exception as exc:
             log("handler crashed: %r" % exc)
+            echo = message.get("id") if isinstance(message, dict) else None
             response = {"jsonrpc": "2.0",
-                        "id": message.get("id") if isinstance(message, dict) else None,
+                        "id": echo if valid_id(echo) else None,
                         "error": {"code": -32603, "message": "Internal error: %s" % exc}}
         if response is not None:
             try:
-                encoded = json.dumps(response, allow_nan=False)
+                emit(response)
             except (ValueError, TypeError) as exc:
-                encoded = json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": message.get("id") if isinstance(message, dict) else None,
-                    "error": {"code": -32603,
-                              "message": "result could not be encoded as JSON: %s" % exc}})
-            sys.stdout.write(encoded + "\n")
-            sys.stdout.flush()
+                # The fallback used to echo message["id"] unvalidated, so an
+                # id this server would never accept came back out in its own
+                # error. Only an id valid_id() approved, or null.
+                echo = message.get("id") if isinstance(message, dict) else None
+                emit({"jsonrpc": "2.0",
+                      "id": echo if valid_id(echo) else None,
+                      "error": {"code": -32603,
+                                "message": "result could not be encoded as JSON: %s" % exc}})
 
 
 if __name__ == "__main__":
