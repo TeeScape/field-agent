@@ -90,6 +90,26 @@ the spawn left a window where the job still read as *queued*, so a second drain 
 `collect`, another session sharing `~/.field-agent`, a restart at the wrong moment — would start
 it again: two codex children in one directory, two allowances spent, one of them orphaned.
 
+**A claim is part of the state, not a side note.** `read_agent` used to ignore the claim file,
+so a server that died between claiming a job and recording it left the job reading *queued*
+forever: every later drain lost the claim, and a lost claim charges a slot, so nothing else
+started either. A claim now reads as `starting` while it is fresh, and is taken back only with
+evidence that nothing ever launched — no pid, no exit code, and an empty event stream. With
+evidence that something *did* launch, the job is `failed`, not retried: a second codex on a live
+session is the worse outcome.
+
+**A lost pid does not kill a live agent.** The pid is recorded after the spawn, and that write
+can fail. The agent is already running and spending quota, so the failure is logged and the
+child is left alone — `read_agent` keeps calling it running because codex is writing events —
+and `drain` re-reads the job before writing `failed` over anything. `started_at` is now the
+pre-spawn time and is never moved, because setting it again afterwards put it *later* than the
+child's own start and the recycled-pid check then read a live wrapper as a stranger.
+
+**Follow-ups queue like everything else.** `follow_up` is the third launch path and used to be
+the only one that ignored `max_parallel`, and it accepted a *running* agent — a thread id
+appears on codex's first line, so "resume a finished agent" was documented and never enforced.
+Both are now refused, and a refused follow-up gives its reserved turn number back.
+
 **Run ids carry random bytes, not the server's pid.** The first version used the pid, which is
 constant for the server's lifetime, so two dispatches inside one second produced the same id; the
 second overwrote the first's `run.json` and its agents became invisible while still spending
@@ -172,7 +192,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-123 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+147 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.

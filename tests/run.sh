@@ -365,8 +365,15 @@ echo "two servers racing on one run"
 # A dry run must not take a turn number the next real follow-up needs.
 LS_DRY=$(ls -d "$HOMEDIR/runs"/*/broken+2 2>/dev/null | wc -l | tr -d ' ')
 [ "$LS_DRY" = "1" ] && ok "a dry follow_up left the number free" || bad "a dry follow_up left the number free" "$LS_DRY dirs"
-[ -d "$(ls -d "$HOMEDIR/runs"/*/ | tail -1).dry-broken" ] && ok "writing its argv somewhere collect skips" \
-  || bad "writing its argv somewhere collect skips" "no .dry-broken"
+# The preview directory is per call, not per agent: two dry runs for one
+# agent used to share it, and one's argv.json then named the other's schema.
+DRYDIRS=$(ls -d "$HOMEDIR/runs"/*/.dry-broken-* 2>/dev/null | wc -l | tr -d ' ')
+[ "$DRYDIRS" -ge 1 ] && ok "writing its argv somewhere collect skips" \
+  || bad "writing its argv somewhere collect skips" "no .dry-broken-* directory"
+for d in $(ls -d "$HOMEDIR/runs"/*/.dry-broken-* 2>/dev/null); do
+  [ -f "$d/argv.json" ] && ok "with the planned argv in it" || bad "with the planned argv in it" "$d"
+  break
+done
 
 RUNDIR=$(ls -d "$HOMEDIR/runs"/*/ | tail -1)
 r=$(python3 - "$RUNDIR" <<'EOF'
@@ -563,6 +570,211 @@ r2=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","p
 has  "with a model in config it names that model" "$r2" "gpt-6.2-astra"
 has  "and warns the plan covers only some names"  "$r2" "is not supported when using Codex"
 rm -f "$CFGMODEL"
+
+echo "the claim is part of the state machine now"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+
+base = os.path.join(os.environ["FIELD_AGENT_HOME"], "statemachine")
+def job(name, meta, claim_age=None, events=None, exitcode=None):
+    d = os.path.join(base, name)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "meta.json"), "w") as fh:
+        json.dump(meta, fh)
+    if claim_age is not None:
+        c = os.path.join(d, "claim")
+        open(c, "w").write("1 1\n")
+        old = time.time() - claim_age
+        os.utime(c, (old, old))
+    if events:
+        open(os.path.join(d, "events.jsonl"), "w").write(events)
+    if exitcode is not None:
+        open(os.path.join(d, "exit"), "w").write(str(exitcode))
+    return d
+
+out = {}
+# No claim at all: plain queued, as before.
+out["plain"] = runner.read_agent(job("plain", {"name": "plain", "state": "queued"}))["state"]
+# Claimed moments ago: somebody is spawning it.
+out["fresh"] = runner.read_agent(
+    job("fresh", {"name": "fresh", "state": "queued"}, claim_age=5))["state"]
+# Claimed long ago and nothing ever ran: the claimer died, take it back.
+out["abandoned"] = runner.read_agent(
+    job("aband", {"name": "aband", "state": "queued"}, claim_age=9999))["state"]
+# Claimed long ago but codex wrote something: a child DID start. Not ours to retry.
+out["abandoned_but_ran"] = runner.read_agent(
+    job("ranit", {"name": "ranit", "state": "queued"}, claim_age=9999,
+        events='{"type":"thread.started","thread_id":"t"}\n'))["state"]
+# Recorded as starting, pid lost, but the event stream is moving: it is running.
+out["pidless_live"] = runner.read_agent(
+    job("live", {"name": "live", "state": "starting", "started_at": time.time() - 600},
+        events='{"type":"thread.started","thread_id":"t"}\n'))["state"]
+# Recorded as starting, pid lost, nothing ever written: it really did die.
+out["pidless_dead"] = runner.read_agent(
+    job("dead", {"name": "dead", "state": "starting",
+                 "started_at": time.time() - 600}))["state"]
+
+# clear_abandoned_claim only acts on the one with no launch evidence.
+out["reclaimed"] = fa.clear_abandoned_claim(os.path.join(base, "aband"))
+out["not_reclaimed_fresh"] = fa.clear_abandoned_claim(os.path.join(base, "fresh"))
+out["not_reclaimed_ran"] = fa.clear_abandoned_claim(os.path.join(base, "ranit"))
+
+# The wrapper can write `exit` and vanish between read_agent's two looks. The
+# liveness probe is the second look: make it write the file, then say "gone".
+d = job("finisher", {"name": "finisher", "state": "running", "pid": 424242,
+                     "started_at": time.time() - 5})
+real_alive = runner.alive
+def alive_but_finishing(pid, started_at=None):
+    open(os.path.join(d, "exit"), "w").write("0")
+    return False
+runner.alive = alive_but_finishing
+out["finished_between_reads"] = runner.read_agent(d)["state"]
+runner.alive = real_alive
+
+print(json.dumps(out))
+EOF
+)
+jhas "an unclaimed job is queued"              "$r" "d['plain']=='queued'"
+jhas "a fresh claim reads as starting"         "$r" "d['fresh']=='starting'"
+jhas "an abandoned claim goes back to queued"  "$r" "d['abandoned']=='queued'"
+jhas "unless a child had already written"      "$r" "d['abandoned_but_ran']=='failed'"
+jhas "a lost pid with a live stream is running" "$r" "d['pidless_live']=='running'"
+jhas "and with nothing written, failed"        "$r" "d['pidless_dead']=='failed'"
+jhas "only the abandoned claim is reclaimed"   "$r" "d['reclaimed'] is True"
+jhas "not a fresh one"                         "$r" "d['not_reclaimed_fresh'] is False"
+jhas "not one whose child ran"                 "$r" "d['not_reclaimed_ran'] is False"
+jhas "an agent that finishes mid-read is done" "$r" "d['finished_between_reads']=='done'"
+
+echo "the index, the ceiling and the fallbacks"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+out = {}
+
+# add_name: an unreadable index is a reason to stop, not to write a stale one
+d = os.path.join(os.environ["FIELD_AGENT_HOME"], "runs", "20260101-000000-aaaaaa")
+os.makedirs(d, exist_ok=True)
+open(os.path.join(d, "run.json"), "w").write('{"names": ["a", "b"], "max_parallel": 3}')
+run = {"dir": d, "names": ["a"], "max_parallel": 3}       # deliberately stale
+os.chmod(os.path.join(d, "run.json"), 0)
+try:
+    fa.add_name(run, "c")
+    out["add_name_raised"] = False
+except Exception:
+    out["add_name_raised"] = True
+os.chmod(os.path.join(d, "run.json"), 0o600)
+out["index_intact"] = json.load(open(os.path.join(d, "run.json")))["names"]
+
+# latest_run: an unpublished directory is newer than everything and is not a run
+os.makedirs(os.path.join(os.environ["FIELD_AGENT_HOME"], "runs",
+                         "20991231-235959-ffffff"), exist_ok=True)
+out["latest"] = fa.latest_run()
+out["latest_parses"] = os.path.isfile(os.path.join(
+    os.environ["FIELD_AGENT_HOME"], "runs", out["latest"], "run.json"))
+
+# reserve_turn: +2 through +201 is 200 turns, which is what the message says
+run2 = {"dir": d, "names": [], "max_parallel": 3}
+labels = []
+try:
+    for _ in range(fa.MAX_TURNS + 2):
+        labels.append(fa.reserve_turn(run2, "z")[0])
+    out["ceiling_msg"] = None
+except RuntimeError as exc:
+    out["ceiling_msg"] = str(exc)
+out["turns_given"] = len(labels)
+out["last_turn"] = labels[-1] if labels else None
+
+# release_turn: an empty reservation goes back, one with files in it does not
+lab, jd = fa.reserve_turn({"dir": d, "names": [], "max_parallel": 3}, "y")
+out["released_empty"] = fa.release_turn(jd)
+lab2, jd2 = fa.reserve_turn({"dir": d, "names": [], "max_parallel": 3}, "y")
+open(os.path.join(jd2, "argv.json"), "w").write("{}")
+out["kept_nonempty"] = fa.release_turn(jd2)
+
+# private_dir will not call a world-readable directory private
+loose = os.path.join(os.environ["FIELD_AGENT_HOME"], "loose")
+os.makedirs(loose, exist_ok=True)
+real = os.chmod
+os.chmod = lambda *a, **k: None          # pretend the chmod silently failed
+real(loose, 0o755)
+try:
+    fa.private_dir(loose)
+    out["private_dir_raised"] = False
+except RuntimeError:
+    out["private_dir_raised"] = True
+os.chmod = real
+print(json.dumps(out))
+EOF
+)
+jhas "an unreadable index stops add_name"      "$r" "d['add_name_raised'] is True"
+jhas "and leaves the names that were there"    "$r" "d['index_intact']==['a','b']"
+jhas "latest_run ignores an unpublished run"   "$r" "d['latest']!='20991231-235959-ffffff'"
+jhas "and only names one with a manifest"     "$r" "d['latest_parses'] is True"
+jhas "the ceiling is the number it claims"     "$r" "d['turns_given']==200"
+jhas "and the last turn is +201"               "$r" "d['last_turn']=='z+201'"
+jhas "and the message says 200"                "$r" "'200' in (d['ceiling_msg'] or '')"
+jhas "an empty reservation can be given back"  "$r" "d['released_empty'] is True"
+jhas "one with files in it cannot"             "$r" "d['kept_nonempty'] is False"
+jhas "a dir it cannot make private is refused" "$r" "d['private_dir_raised'] is True"
+
+echo "follow_up is admitted like every other launch"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+
+rid = "20260103-000000-cccccc"
+d = os.path.join(os.environ["FIELD_AGENT_HOME"], "runs", rid)
+a = os.path.join(d, "worker")
+os.makedirs(a, exist_ok=True)
+open(os.path.join(d, "run.json"), "w").write(
+    json.dumps({"names": ["worker"], "max_parallel": 1}))
+open(os.path.join(a, "events.jsonl"), "w").write(
+    '{"type":"thread.started","thread_id":"01thread"}\n')
+# Still running: a thread id exists from its first line, which is what used to
+# be enough to resume it.
+json.dump({"name": "worker", "state": "running", "pid": os.getpid(),
+           "started_at": time.time(), "cwd": "/tmp"},
+          open(os.path.join(a, "meta.json"), "w"))
+out = {}
+try:
+    fa.tool_follow_up({"run_id": rid, "name": "worker", "prompt": "more"})
+    out["running"] = "accepted"
+except Exception as exc:
+    out["running"] = str(exc)
+
+# Finished, but the single slot is taken by another agent of the run.
+json.dump({"name": "worker", "state": "running", "pid": os.getpid(),
+           "started_at": time.time(), "cwd": "/tmp"},
+          open(os.path.join(a, "meta.json"), "w"))
+open(os.path.join(a, "exit"), "w").write("0")
+b = os.path.join(d, "busy")
+os.makedirs(b, exist_ok=True)
+json.dump({"name": "busy", "state": "running", "pid": os.getpid(),
+           "started_at": time.time()}, open(os.path.join(b, "meta.json"), "w"))
+open(os.path.join(b, "events.jsonl"), "w").write('{"type":"turn.started"}\n')
+open(os.path.join(d, "run.json"), "w").write(
+    json.dumps({"names": ["worker", "busy"], "max_parallel": 1}))
+try:
+    fa.tool_follow_up({"run_id": rid, "name": "worker", "prompt": "more"})
+    out["busy"] = "accepted"
+except Exception as exc:
+    out["busy"] = str(exc)
+out["left_no_reservation"] = sorted(
+    n for n in os.listdir(d) if n.startswith("worker+"))
+print(json.dumps(out))
+EOF
+)
+jhas "a running agent cannot be resumed"       "$r" "'has finished' in d['running']"
+jhas "nor can one when every slot is busy"     "$r" "'slots are busy' in d['busy']"
+jhas "and a refusal reserves no turn number"   "$r" "d['left_no_reservation']==[]"
 
 echo "a misspelled argument is refused, not ignored"
 r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"collect","arguments":{"wait_s":30}}}' | tail -1)

@@ -19,6 +19,7 @@ stdio rules obeyed: stdout carries nothing but one JSON-RPC message per line;
 logging goes to stderr.
 """
 
+import binascii
 import contextlib
 import fcntl
 import io
@@ -39,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.2.5"
+SERVER_VERSION = "0.3.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -67,7 +68,40 @@ def private_dir(path):
         os.chmod(path, 0o700)
     except OSError:
         pass
+    # The chmod above was allowed to fail quietly, and the README says
+    # everything here is 0700. One of those had to go: a directory anyone can
+    # read is not somewhere to put a prompt, so say so instead of carrying on.
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        return path
+    if mode & 0o077:
+        raise RuntimeError(
+            "%s is mode %o - group or other can reach it, and prompts, argv and "
+            "agent reports live there. field-agent could not make it private." % (path, mode))
+    fsync_dir(os.path.dirname(path.rstrip(os.sep)) or ".")
     return path
+
+
+def fsync_dir(path):
+    """Make a rename or a mkdir survive a host crash, not just a process one.
+
+    fsync on the file persists its contents; the directory entry that gives it
+    its name is a separate write. A machine that loses power right after
+    run.json's first rename returned could come back with the run directory
+    there and no manifest in it - and nothing else can tell you which agents
+    were in that run.
+    """
+    try:
+        fd = os.open(path, getattr(os, "O_DIRECTORY", os.O_RDONLY))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass            # some filesystems refuse it; the rename still happened
+    finally:
+        os.close(fd)
 
 
 def write_private(path, text):
@@ -88,6 +122,7 @@ def write_private(path, text):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        fsync_dir(os.path.dirname(path) or ".")
     except BaseException:
         try:
             os.unlink(tmp)
@@ -123,8 +158,15 @@ def add_name(run, name):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 info = json.load(fh)
-        except Exception:
-            info = {k: v for k, v in run.items() if k != "dir"}
+        except Exception as exc:
+            # This used to fall back to the caller's own snapshot of the run,
+            # which is older than the file by definition. Writing that back
+            # deleted every name another process had added since - agents that
+            # were running, and then invisible to every later collect. A read
+            # that failed is a reason to stop, not to guess.
+            raise RuntimeError(
+                "could not read %s to add %r (%s). Nothing was changed; the agents already "
+                "in it are still there." % (path, name, exc))
         names = [n for n in info.get("names") or [] if isinstance(n, str)]
         if name not in names:
             names.append(name)
@@ -132,6 +174,9 @@ def add_name(run, name):
         write_private(path, json.dumps(info, indent=1))
     run["names"] = names
     return names
+
+
+MAX_TURNS = 200
 
 
 def reserve_turn(run, name):
@@ -163,8 +208,26 @@ def reserve_turn(run, name):
                         pass
                     return label, path
             turn += 1
-            if turn > 200:
-                raise RuntimeError("%s already has 200 follow-up turns" % name)
+            if turn > MAX_TURNS + 1:
+                # +2 through +(MAX_TURNS+1) is MAX_TURNS turns. The old bound
+                # of 200 offered 199 of them and said 200 in the message.
+                raise RuntimeError("%s already has %d follow-up turns" % (name, MAX_TURNS))
+
+
+def release_turn(job_dir):
+    """Hand back a reserved directory that never became an agent.
+
+    reserve_turn has to claim the number before the work that can fail - a
+    rejected model, an unreadable thread id - and a failure that keeps the
+    directory spends one of the turns for good. rmdir only: it refuses on a
+    directory with anything in it, so a reservation that got as far as writing
+    files is never removed by this.
+    """
+    try:
+        os.rmdir(job_dir)
+        return True
+    except OSError:
+        return False
 
 
 def log(msg):
@@ -243,8 +306,18 @@ def latest_run():
                     return name
         except Exception:
             continue
-    if names:
-        return names[-1]
+    # No fallback to "the newest directory". A dispatch creates the directory
+    # before it writes run.json, so the newest directory can be one that was
+    # never published - and bare `collect` then failed on a run that does not
+    # exist yet instead of reading the last real one. A parsed dry run is a
+    # worse answer than a parsed live one, and a better answer than that.
+    for name in reversed(names):
+        try:
+            with open(os.path.join(RUNS, name, "run.json"), "r", encoding="utf-8") as fh:
+                json.load(fh)
+        except Exception:
+            continue
+        return name
     raise RuntimeError("no runs yet. dispatch some agents first.")
 
 
@@ -269,12 +342,39 @@ def claim(job_dir):
     return True
 
 
+def clear_abandoned_claim(job_dir):
+    """Drop a claim whose owner is gone and that never started anything.
+
+    Only with evidence: no pid recorded, no exit code, nothing written by a
+    child, and the claim older than the handover window. Reclaiming on
+    anything less risks a second codex on a live thread, which is worse than a
+    stuck queue.
+    """
+    claim_path = os.path.join(job_dir, "claim")
+    try:
+        age = time.time() - os.path.getmtime(claim_path)
+    except OSError:
+        return False
+    if age < runner.HANDOVER:
+        return False
+    agent = runner.read_agent(job_dir)
+    if agent["state"] != "queued" or agent["pid"] or agent["exit_code"] is not None:
+        return False
+    try:
+        os.unlink(claim_path)
+    except OSError:
+        return False
+    log("reclaimed %s: its claim was %.0fs old and nothing had started" % (job_dir, age))
+    return True
+
+
 def start_job(run, name, binary):
     """Spawn one job that is currently queued. Returns its pid, or None when
     another drain already claimed it."""
     job_dir = os.path.join(run["dir"], name)
     if not claim(job_dir):
-        return None
+        if not (clear_abandoned_claim(job_dir) and claim(job_dir)):
+            return None
     with open(os.path.join(job_dir, "argv.json"), "r", encoding="utf-8") as fh:
         saved = json.load(fh)
     meta_path = os.path.join(job_dir, "meta.json")
@@ -283,11 +383,21 @@ def start_job(run, name, binary):
     argv = saved["argv"]
     argv[0] = binary                      # the binary may have moved since dispatch
     meta["state"] = "starting"
+    # Before the spawn, and never moved afterwards. Setting it again on the
+    # second write put it LATER than the child's own start, and the recycled-pid
+    # check then read a perfectly live wrapper as a stranger's process.
     meta["started_at"] = time.time()
     write_meta(job_dir, meta)             # claimed and recorded before anything runs
     pid = runner.spawn(argv, job_dir, meta.get("cwd") or run["dir"])
-    meta.update({"pid": pid, "state": "running", "started_at": time.time()})
-    write_meta(job_dir, meta)
+    meta.update({"pid": pid, "state": "running"})
+    try:
+        write_meta(job_dir, meta)
+    except OSError as exc:
+        # The child is already running and spending quota. Losing its pid costs
+        # us the liveness check, not the agent: read_agent sees the event
+        # stream it writes and keeps calling it running. Raising here would
+        # have let drain mark a live agent failed and hand its slot away.
+        log("started %s (pid %d) but could not record it: %r" % (name, pid, exc))
     return pid
 
 
@@ -341,6 +451,17 @@ def drain(run, agents, binary):
             # the queue being retried every second while collect insisted
             # quota was being spent on it.
             job_dir = os.path.join(run["dir"], a["name"])
+            # Only when nothing started. An exception from the bookkeeping
+            # AFTER a successful spawn used to land here too, and this wrote
+            # "failed" over a live agent and then left its slot free for the
+            # next one: two agents, one slot, and a report that said the first
+            # had never run.
+            after = runner.read_agent(job_dir)
+            if after["state"] in ("running", "starting", "done"):
+                running += 1
+                log("%s raised after its child was already up (%r); leaving it alone"
+                    % (a["name"], exc))
+                continue
             try:
                 write_meta(job_dir, {"name": a["name"], "state": "failed", "pid": None,
                                      "start_error": str(exc)[:400]})
@@ -758,33 +879,63 @@ def tool_follow_up(args):
         raise RuntimeError(
             "%s has no thread id yet, so there is no session to resume. It is %s."
             % (name, previous["state"]))
+    # "Resume a finished agent" was documented and never enforced: a thread id
+    # appears in the event stream on the agent's FIRST line, so a follow-up was
+    # accepted while the original turn was still running - two codex processes
+    # on one session, and nothing here can say what that does to its contents.
+    if previous["state"] not in ("done", "failed"):
+        raise RuntimeError(
+            "%s is %s. A session can be resumed when its turn has finished - collect it "
+            "first, then follow up." % (name, previous["state"]))
 
     dry = bool(args.get("dry_run"))
     binary = codex_bin() if dry else require_ready()
     binary = binary or "codex"
+    if not dry:
+        # dispatch and collect both honour max_parallel; follow_up was the one
+        # launch path that did not, so max_parallel: 1 could be holding three
+        # agents in the queue while three resumed turns ran.
+        busy = sum(1 for a in agents_of(run) if a["state"] in ("running", "starting"))
+        if busy >= run["max_parallel"]:
+            raise RuntimeError(
+                "%d of this run's %d slots are busy. Collect what is running before resuming "
+                "another turn." % (busy, run["max_parallel"]))
     if dry:
         # A dry run spawns nothing, so it must not reserve a turn number: the
         # schema and argv files have to be real, but they go in a hidden
         # directory that collect skips, and the next real follow-up still gets
         # the next number.
         label = "%s+dry" % name
-        job_dir = private_dir(os.path.join(run["dir"], ".dry-" + name))
+        # Per call, not per agent: two dry runs for the same agent used to
+        # share the directory, so one's argv.json ended up pointing at the
+        # other's schema.json. The leading dot keeps it out of collect, and
+        # out of reach of any real turn label.
+        job_dir = private_dir(os.path.join(
+            run["dir"], ".dry-%s-%d-%s" % (name, os.getpid(), binascii.hexlify(os.urandom(4)).decode())))
     else:
         label, job_dir = reserve_turn(run, name)
     job = {"name": name, "prompt": prompt, "schema": args.get("schema"),
            "model": args.get("model")}
-    if job["schema"]:
-        write_private(os.path.join(job_dir, "schema.json"),
-                      json.dumps(runner.strict_schema(job["schema"])))
-    argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
-                                   model=args.get("model") or config().get("model"),
-                                   ignore_user_config=not config().get("user_config"),
-                                   thread_id=previous["thread_id"])
-    write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
-    cwd = previous["cwd"] or run["dir"]
-    write_meta(job_dir, {"name": label, "mode": "resume", "cwd": cwd,
-                         "sandbox": None, "schema": bool(job["schema"]),
-                         "state": "queued", "pid": None, "queued_at": time.time()})
+    try:
+        if job["schema"]:
+            write_private(os.path.join(job_dir, "schema.json"),
+                          json.dumps(runner.strict_schema(job["schema"])))
+        argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
+                                       model=args.get("model") or config().get("model"),
+                                       ignore_user_config=not config().get("user_config"),
+                                       thread_id=previous["thread_id"])
+        write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
+        cwd = previous["cwd"] or run["dir"]
+        write_meta(job_dir, {"name": label, "mode": "resume", "cwd": cwd,
+                             "sandbox": None, "schema": bool(job["schema"]),
+                             "state": "queued", "pid": None, "queued_at": time.time()})
+    except BaseException:
+        # The turn number is reserved before this work, because the work is
+        # what can fail. Keeping the empty directory would spend one of the
+        # 200 turns on a rejected model, every time, until none were left.
+        if not dry:
+            release_turn(job_dir)
+        raise
     if dry:
         return {"content": [{"type": "text", "text": "Dry run, nothing started:\n  " + " ".join(argv)}],
                 "structuredContent": {"run_id": run_id, "argv": argv, "dry_run": True}}
@@ -805,8 +956,11 @@ def tool_follow_up(args):
     write_meta(job_dir, meta)
     add_name(run, label)
     pid = runner.spawn(argv, job_dir, cwd)
-    meta.update({"pid": pid, "state": "running", "started_at": time.time()})
-    write_meta(job_dir, meta)
+    meta.update({"pid": pid, "state": "running"})
+    try:
+        write_meta(job_dir, meta)
+    except OSError as exc:
+        log("resumed %s (pid %d) but could not record it: %r" % (label, pid, exc))
     return {"content": [{"type": "text", "text":
                          "Resumed %s as %s (thread %s). It is spending quota now; collect to "
                          "read the answer.\nNote: a resumed turn carries no sandbox flag - codex "

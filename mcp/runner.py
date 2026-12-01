@@ -39,6 +39,9 @@ NEVER_VALUES = frozenset(("danger-full-access",))
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 STALE_AFTER = 12 * 3600      # a "running" agent older than this with no exit is gone
+# How long a job may sit claimed-but-not-yet-running before the process that
+# claimed it is assumed gone. It covers one spawn, not one turn.
+HANDOVER = 120
 REPORT_LIMIT = 64 * 1024     # of an agent's report, into a tool result
 
 
@@ -410,9 +413,24 @@ def read_agent(job_dir):
     if exit_raw is not None and exit_raw.strip().isdigit():
         exit_code = int(exit_raw.strip())
 
+    def size_of(name):
+        try:
+            return os.path.getsize(os.path.join(job_dir, name))
+        except OSError:
+            return 0
+
     pid = meta.get("pid")
     declared = meta.get("state")
     started_at = meta.get("started_at")
+    # Did a child ever actually run here? An event line is written by codex
+    # itself, so its presence is positive evidence of a launch - and its
+    # absence, past the handover window, is evidence that nothing started.
+    launched = size_of("events.jsonl") > 0 or size_of("stderr.log") > 0
+    claim_at = None
+    try:
+        claim_at = os.path.getmtime(os.path.join(job_dir, "claim"))
+    except OSError:
+        pass
     if exit_code is not None:
         state = "done" if exit_code == 0 else "failed"
     elif declared == "failed":
@@ -420,11 +438,31 @@ def read_agent(job_dir):
     elif declared == "planned":
         state = "planned"                # a dry run: nothing was ever going to start
     elif declared in ("queued", None) and not pid:
-        state = "queued"
+        # A claim file means some process took this job and has not recorded
+        # what came of it. Ignoring it was how a crash wedged a queue: the job
+        # read as queued, every later drain lost the claim, and the lost claim
+        # charged the only slot - so nothing else ever started either.
+        if claim_at is None:
+            state = "queued"
+        elif time.time() - claim_at < HANDOVER:
+            state = "starting"
+        elif not launched:
+            # Nobody is coming back and nothing ever ran: the claim is
+            # abandoned and the job can be started again. Only with that
+            # evidence - a second codex on a live thread is the worse outcome.
+            state = "queued"
+        else:
+            state = "failed"
     elif declared == "starting" and not pid:
-        # Claimed but not yet recorded. Only a crash in that window leaves it
-        # here, and only for a moment; past the window it is simply gone.
-        state = "starting" if (started_at and time.time() - started_at < 120) else "failed"
+        # Claimed, recorded, then the recorder died before saving the pid.
+        # If codex has written anything at all it IS running, and calling it
+        # failed at the 120-second mark both lied and freed its slot.
+        if launched:
+            state = ("failed" if (started_at and time.time() - started_at > STALE_AFTER)
+                     else "running")
+        else:
+            state = ("starting" if (started_at and time.time() - started_at < HANDOVER)
+                     else "failed")
     elif alive(pid, started_at):
         # An agent cannot run forever. If it looks alive long past any plausible
         # turn, the pid has been recycled and nobody is coming back.
@@ -434,7 +472,17 @@ def read_agent(job_dir):
         # Started, no longer running, and no exit record: the machine or the
         # process died between the two. Reporting this as "running" forever is
         # the lie; reporting it as failed with an unknown code is the truth.
-        state = "failed" if pid else "queued"
+        #
+        # Unless the wrapper finished between the two reads above - it writes
+        # `exit` and disappears, in that order, so "no exit, then not alive"
+        # is exactly what a successful finish looks like from here. Ask the
+        # file again before calling a finished agent failed.
+        again = slurp("exit")
+        if again is not None and again.strip().isdigit():
+            exit_code = int(again.strip())
+            state = "done" if exit_code == 0 else "failed"
+        else:
+            state = "failed" if pid else "queued"
 
     ev = read_events(os.path.join(job_dir, "events.jsonl"))
     # An agent's report is whatever it decided to write. It goes into a tool
