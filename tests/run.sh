@@ -564,6 +564,17 @@ has  "with a model in config it names that model" "$r2" "gpt-6.2-astra"
 has  "and warns the plan covers only some names"  "$r2" "is not supported when using Codex"
 rm -f "$CFGMODEL"
 
+echo "a misspelled argument is refused, not ignored"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"collect","arguments":{"wait_s":30}}}' | tail -1)
+jhas "a near-miss argument name is an error"  "$r" "d['error']['code']==-32602"
+jhas "and the message names the bad key"      "$r" "'wait_s' in d['error']['message']"
+jhas "and lists what the tool does take"      "$r" "'wait_seconds' in d['error']['message']"
+jhas "and nothing ran"                        "$r" "'result' not in d"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_setup","arguments":{"verbose":true}}}' | tail -1)
+jhas "even on a tool that takes nothing"      "$r" "d['error']['code']==-32602"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"collect","arguments":{"wait_seconds":0}}}' | tail -1)
+jhas "the real argument still works"          "$r" "'error' not in d"
+
 echo "a finished agent does not stay a zombie"
 r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>&1
 import errno, json, os, sys, time

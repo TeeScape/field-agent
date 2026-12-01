@@ -105,6 +105,12 @@ first live run; now every object in a schema gets `additionalProperties: false` 
 `turn.failed` record. Those same three agents reported only "the output is not valid JSON" —
 true, the file was empty — while `Invalid schema for response_format` lay unread one file away.
 
+**An argument name it does not know is an error, not a shrug.** Every schema said
+`additionalProperties: false` and nothing enforced it, so `wait_s` instead of `wait_seconds`
+read as "do not wait" and `collect` answered *still running* the instant it was called — which
+looks exactly like a tool ignoring its own argument. A near-miss key now comes back as
+`-32602` naming the key and listing the ones that exist, before anything runs.
+
 **Everything it writes is `0700`/`0600`.** Prompts, argv and reports are the user's business.
 
 **The exit code is recorded by a one-line `sh` wrapper**, because an agent outlives the tool
@@ -166,7 +172,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-117 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+123 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.

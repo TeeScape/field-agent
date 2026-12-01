@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.2.4"
+SERVER_VERSION = "0.2.5"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -465,6 +465,26 @@ TOOLS = [
 ]
 
 
+def schema_of(name):
+    for t in TOOLS:
+        if t["name"] == name:
+            return t.get("inputSchema") or {}
+    return {}
+
+
+def unknown_args(name, args):
+    """Argument names this tool does not have, in the order they were given.
+
+    Only the top level: a job's own keys are checked by runner.validate, which
+    has the job's name to put in the message.
+    """
+    schema = schema_of(name)
+    if schema.get("additionalProperties") is not False:
+        return []
+    known = set(schema.get("properties") or {})
+    return [k for k in args if k not in known] if isinstance(args, dict) else []
+
+
 def tool_check_setup(_args):
     binary = codex_bin()
     version = None
@@ -839,8 +859,19 @@ def handle(message):
         handler = HANDLERS.get(params.get("name"))
         if handler is None:
             return fail(-32602, "Unknown tool: %s" % params.get("name"))
+        args = params.get("arguments") or {}
+        # Every schema says additionalProperties:false, but nothing enforced it,
+        # and a misspelled key is not a harmless key: `wait_s` instead of
+        # `wait_seconds` read as "do not wait", so collect answered "still
+        # running" the instant it was called and looked like a tool that
+        # ignores its own argument. Refuse it by name instead.
+        bad = unknown_args(params.get("name"), args)
+        if bad:
+            return fail(-32602, "%s takes no argument %s. It takes: %s" % (
+                params.get("name"), ", ".join(repr(b) for b in bad),
+                ", ".join(sorted(schema_of(params.get("name")).get("properties") or {})) or "nothing"))
         try:
-            return ok(handler(params.get("arguments") or {}))
+            return ok(handler(args))
         except Exception as exc:
             log("tool failed: %r" % exc)
             return ok({"content": [{"type": "text", "text": str(exc)}], "isError": True})
