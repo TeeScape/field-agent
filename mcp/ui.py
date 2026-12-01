@@ -145,6 +145,12 @@ def layout(rows, cols, run_id, agents, log, buffer, confirm=None, version="?", n
         widths[2] = 0
         doing_w = cols - sum(widths) - len(widths)
 
+    # The agents are the point and the log is the footnote, so a short
+    # terminal shrinks the log rather than the table. Fixed at six, a
+    # fourteen-line window showed one agent of six and said "and 5 more"
+    # under a log nobody had asked to see.
+    log_rows = max(2, min(LOG_LINES, (rows - 8) // 2))
+
     def row(cells):
         parts = []
         for cell, w in zip(cells, widths):
@@ -154,18 +160,18 @@ def layout(rows, cols, run_id, agents, log, buffer, confirm=None, version="?", n
         return fit(" ".join(parts), cols)
 
     out.append(row(["NAME", "STATE", "MODEL", "TOKENS", "TIME", "DOING"]))
-    body = rows - len(out) - LOG_LINES - 4
+    body = rows - len(out) - log_rows - 4
     shown = agents[:max(1, body)]
     for a in shown:
         out.append(row([a["name"], a["state"], a.get("model") or "default",
                         human_tokens(a.get("tokens")), elapsed(a, now), doing(a)]))
     if len(agents) > len(shown):
         out.append(fit("  ... and %d more" % (len(agents) - len(shown)), cols))
-    while len(out) < rows - LOG_LINES - 3:
+    while len(out) < rows - log_rows - 3:
         out.append("")
 
     out.append(rule)
-    tail = list(log)[-LOG_LINES:]
+    tail = list(log)[-log_rows:]
     for line in tail:
         out.append(fit(line, cols))
     while len(out) < rows - 2:

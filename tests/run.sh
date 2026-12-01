@@ -1439,6 +1439,16 @@ narrow = ui.layout(24, 52, "r", agents, [], "", None, "9.9.9", now)
 out["narrow_widest"] = max(len(l) for l in narrow)
 out["narrow_has_model"] = "MODEL" in "\n".join(narrow)
 out["narrow_rows"] = len([l for l in narrow if l.startswith(("one ", "two ", "three ", "four "))])
+# The agents are the point: a 14-line window must not spend six lines on the
+# log and leave one row of table, which is what a fixed log height did.
+many = ["log %d" % i for i in range(8)]
+short = ui.layout(14, 100, "r", agents, many, "", None, "9.9.9", now)
+out["short_agents"] = len([l for l in short if l.startswith(("one ", "two ", "three ", "four "))])
+out["short_log"] = len([l for l in short if l.startswith("log ")])
+tall = ui.layout(30, 100, "r", agents, many, "", None, "9.9.9", now)
+out["tall_agents"] = len([l for l in tall if l.startswith(("one ", "two ", "three ", "four "))])
+out["tall_log"] = len([l for l in tall if l.startswith("log ")])
+
 # the command line is unwrapped from the login shell codex wraps it in
 spec2 = importlib.util.spec_from_file_location("runner", os.path.join(os.environ["ROOT"], "mcp", "runner.py"))
 runner = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(runner)
@@ -1485,6 +1495,8 @@ jhas "a failed one says why, on its row"             "$r" "'not supported' in d[
 jhas "the typed line is the last thing on screen"    "$r" "d['last']=='> typed'"
 jhas "a confirmation takes that line over"           "$r" "'[y/N]' in d['confirm_last']"
 jhas "a narrow terminal drops the model column"      "$r" "d['narrow_has_model'] is False"
+jhas "a short one shrinks the log, not the table"    "$r" "d['short_agents']==3 and d['short_log']==3"
+jhas "and a tall one shows both in full"             "$r" "d['tall_agents']==4 and d['tall_log']==6"
 jhas "and still does not wrap"                       "$r" "d['narrow_widest']<=52"
 jhas "nor lose an agent"                             "$r" "d['narrow_rows']==4"
 jhas "the login shell is unwrapped from a command"   "$r" "d['unwrapped']['text']=='grep -rn foo src/'"
