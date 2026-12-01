@@ -1,0 +1,150 @@
+# field-agent
+
+**Send several Codex agents out on jobs and collect their reports.** A Claude Code plugin and
+MCP server: Claude starts up to six `codex exec` processes at once — each with its own brief,
+working directory and sandbox — and reads back what they found.
+
+Every agent runs on the **ChatGPT subscription you already pay for**. There is no API-key path
+at all: field-agent does not read, pass or fall back to `OPENAI_API_KEY`, and if codex is not
+signed in with ChatGPT it says so and stops rather than offering you a billed alternative.
+
+Zero dependencies. Python 3.8+, standard library only.
+
+## What it is for
+
+Three reasons to send an agent rather than doing the work here:
+
+- **An independent read.** A model that did not write the code reviewing the code.
+- **Work that would not fit.** An audit across a repository that would swamp this conversation.
+- **Several things at once.** Four directories, four agents, one wait.
+
+It is a launcher and a collector. It does not summarise, rank or merge what the agents say, and
+it never starts an agent outside an explicit tool call.
+
+## Install
+
+```
+/plugin marketplace add TeeScape/field-agent
+/plugin install field-agent@field-agent
+```
+
+Needs the [Codex CLI](https://github.com/openai/codex), signed in:
+
+```bash
+brew install --cask codex    # or: npm install -g @openai/codex
+codex login                  # choose ChatGPT, not an API key
+```
+
+## The tools
+
+| tool | spends quota | what it does |
+|---|---|---|
+| `check_setup` | no | is codex installed, signed in, and with what inherited |
+| `dispatch` | **yes** | start up to six agents, return immediately |
+| `collect` | no new turn | read reports; also starts anything still queued |
+| `follow_up` | **yes** | one more turn to an agent that already ran, keeping its context |
+
+A job is a name, a prompt, and optionally a `cwd`, `writable`, `add_dir`, `worktree`, a
+`schema` for a structured answer, or a `review` block that runs `codex exec review` instead.
+
+```
+Sent 3 agents on the ChatGPT plan.
+  review-api     running  ~/work/api
+  audit-css      running  ~/work/web
+  check-docs     queued
+```
+
+## Three limits, stated rather than discovered
+
+- **Queued agents do not start by themselves.** Beyond `max_parallel` (default 3) they wait, and
+  they begin only inside a `collect` call. There is no daemon, no timer, nothing runs while you
+  are away. Dispatch six and never collect and three of them never ran. `done` stays false while
+  anything is queued, and `dispatch` says so in its own output.
+- **`review` and `follow_up` agents carry no sandbox.** `codex exec review` and
+  `codex exec resume` reject `--sandbox` outright — exit 2, before any model call — so those two
+  are less constrained than an ordinary agent. That is codex's shape, not a missing feature here.
+- **An agent that looks alive for more than twelve hours is called failed.** A pid says a
+  process exists, not that it is *our* process: after a reboot the number can belong to anything.
+  field-agent checks the process start time against the job's, and bounds the rest with time.
+- **Two writable agents in one directory will corrupt each other's work.** field-agent cannot
+  detect the race. Separate directories, or `worktree: true`.
+
+## Decisions worth knowing about
+
+**stdin is always `/dev/null`.** `codex exec` reads stdin whenever it is not a TTY — even when
+the prompt arrived as an argument — and blocks for an EOF that a parent's pipe never sends. That
+is a hang with no output and no timeout. The test suite fails loudly if a child ever gets
+anything else.
+
+**`--ignore-user-config` is passed by default.** `~/.codex/config.toml` can point
+`openai_base_url` at another provider entirely; on the machine this was built on it does, and a
+local server is listening. For an unattended fan-out, silently running somewhere else is worse
+than losing a model preference — and `~/.field-agent/config.json` can set the model back. Set
+`"user_config": true` there to inherit it anyway.
+
+**Read-only unless asked.** `-s read-only` is the default; `writable: true` gives
+`-s workspace-write` scoped to the job's directory.
+
+**A job is claimed before it is spawned**, with an `O_EXCL` file. Recording the pid only after
+the spawn left a window where the job still read as *queued*, so a second drain — another
+`collect`, another session sharing `~/.field-agent`, a restart at the wrong moment — would start
+it again: two codex children in one directory, two allowances spent, one of them orphaned.
+
+**Run ids carry random bytes, not the server's pid.** The first version used the pid, which is
+constant for the server's lifetime, so two dispatches inside one second produced the same id; the
+second overwrote the first's `run.json` and its agents became invisible while still spending
+quota. Both of these are now things the test suite goes red about.
+
+**Everything it writes is `0700`/`0600`.** Prompts, argv and reports are the user's business.
+
+**The exit code is recorded by a one-line `sh` wrapper**, because an agent outlives the tool
+call that started it and nobody is left to `wait()` for it. The wrapper passes argv through
+untouched, so a prompt full of quotes is not a quoting problem.
+
+## State
+
+Runs live in `~/.field-agent/runs/<run_id>/<agent>/` — the exact argv, the event stream, stderr,
+the final report, the exit code. `collect` is a pure function of that tree, which is why a
+restarted server can still read a finished run, and why the tests can assert every state from
+directories built by hand.
+
+Optional `~/.field-agent/config.json`:
+
+```json
+{"max_parallel": 3, "default_cwd": "~/work", "model": null, "user_config": false}
+```
+
+## Tests
+
+```bash
+./tests/run.sh
+```
+
+88 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
+CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
+because `ubuntu-latest` no longer ships it.
+
+The plumbing was then proved against the real CLI: one agent, one allowance, exit 0, the report
+came back.
+
+Before the first release the whole thing was reviewed adversarially across six dimensions, and
+every finding was reproduced before being believed. Twenty-five survived, including a critical
+one (the run-id collision above) and eight about the tests themselves — among them four checks
+that passed with the guard they were named after deleted. Those are fixed and the guards now have
+checks that fail without them: reverting the run-id fix turns three red, reverting the claim
+turns two red.
+
+## Repo layout
+
+```
+.claude-plugin/     plugin.json + marketplace.json (this repo is its own marketplace)
+mcp/                field-agent-server.py, and runner.py which builds argv and reads state
+commands/send.md    the /field-agent:send command
+skills/field-agent/ when to send an agent, and when not to
+tests/              the suite, and the free codex it runs against
+```
+
+## License
+
+MIT.

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# A codex that costs nothing. It exists so the suite can prove the argv
+# contract, the queue, and the collector without a network, a model, or a
+# minute of the user's ChatGPT allowance.
+#
+# It is deliberately strict about one thing: if its stdin is not /dev/null it
+# fails loudly. Real codex reads stdin whenever it is not a TTY and blocks for
+# an EOF that never comes, which is a silent hang. Here it is a red test.
+set -u
+# Exact, not clever: is file descriptor 0 the same character device as
+# /dev/null? An earlier version guessed from readlink and quietly passed a
+# pipe, which would have made the most important test in this suite a no-op.
+if ! python3 -c 'import os,stat,sys
+a=os.fstat(0); b=os.stat("/dev/null")
+sys.exit(0 if stat.S_ISCHR(a.st_mode) and a.st_rdev==b.st_rdev else 1)' 2>/dev/null; then
+  echo "FAKE-CODEX-STDIN-NOT-DEVNULL" >&2
+  exit 97
+fi
+printf '%s\n' "$@" > "${FAKE_CODEX_ARGV:-/dev/null}"
+
+out=""; want_json=0
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && out="$a"
+  [ "$a" = "--json" ] && want_json=1
+  prev="$a"
+done
+
+[ -n "${FAKE_CODEX_SLEEP:-}" ] && sleep "$FAKE_CODEX_SLEEP"
+
+if [ "$want_json" = "1" ]; then
+  echo '{"type":"thread.started","thread_id":"'"${FAKE_CODEX_THREAD:-01a2b3c4-0000-7000-8000-000000000001}"'"}'
+  echo '{"type":"turn.started"}'
+  echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"fake"}}'
+  echo '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":0,"output_tokens":2}}'
+fi
+echo "a fake agent ran" >&2
+[ -n "$out" ] && printf '%s' "${FAKE_CODEX_REPORT:-all clear}" > "$out"
+exit "${FAKE_CODEX_EXIT:-0}"

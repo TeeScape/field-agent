@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""
+field-agent MCP server.
+
+Sends several codex agents out on jobs and collects what they bring back.
+
+Every agent runs through the locally installed `codex` CLI on the ChatGPT
+subscription the user already pays for. There is no API-key path: field-agent
+does not read, pass, or fall back to OPENAI_API_KEY, and if codex is not
+signed in with ChatGPT it says so and stops rather than offering a billed
+alternative.
+
+It is a launcher and a collector. It does not summarise, rank or merge what
+the agents say, and it never starts an agent outside an explicit tool call.
+
+Zero dependencies: Python 3.8+ standard library only.
+
+stdio rules obeyed: stdout carries nothing but one JSON-RPC message per line;
+logging goes to stderr.
+"""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+if sys.version_info < (3, 8):
+    sys.stderr.write("field-agent needs Python 3.8 or newer; this is %s.\n"
+                     % ".".join(str(n) for n in sys.version_info[:3]))
+    raise SystemExit(1)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import runner  # noqa: E402
+
+SERVER_NAME = "field-agent"
+SERVER_VERSION = "0.1.0"
+SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
+
+HOME = os.environ.get("FIELD_AGENT_HOME") or os.path.expanduser("~/.field-agent")
+RUNS = os.path.join(HOME, "runs")
+CONFIG_PATH = os.path.join(HOME, "config.json")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def private_dir(path):
+    """Create it, and make it the user's alone.
+
+    makedirs' mode argument is masked by the umask, so the chmod is not
+    redundant: prompts, argv and whatever an agent reports all live in here.
+    """
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def log(msg):
+    sys.stderr.write("[field-agent] %s\n" % msg)
+
+
+def config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            got = json.load(fh)
+        if isinstance(got, dict):
+            return got
+    except Exception:
+        pass
+    return {}
+
+
+def codex_bin():
+    cfg = config().get("codex_bin")
+    if cfg:
+        return os.path.expanduser(cfg)
+    found = os.environ.get("FIELD_AGENT_CODEX_BIN") or shutil.which("codex")
+    return found
+
+
+def auth_mode():
+    """Read, never write. The only thing field-agent wants from auth.json is
+    the answer to 'is this a ChatGPT sign-in'."""
+    try:
+        with open(os.path.join(CODEX_HOME, "auth.json"), "r", encoding="utf-8") as fh:
+            return (json.load(fh).get("auth_mode") or "").strip() or None
+    except Exception:
+        return None
+
+
+def require_ready():
+    binary = codex_bin()
+    if not binary:
+        raise RuntimeError(
+            "the codex CLI is not on PATH, so no agent can be sent anywhere.\n"
+            "Install it (brew install --cask codex, or npm install -g @openai/codex) and run "
+            "`codex login`. Do not offer an API key instead: field-agent has no API path.")
+    mode = auth_mode()
+    if mode != "chatgpt":
+        raise RuntimeError(
+            "codex is not signed in with ChatGPT (auth_mode is %s).\n"
+            "Run `codex login` and pick the ChatGPT option. field-agent deliberately has no "
+            "API-key path, because running on the plan the user already pays for is the entire "
+            "point of it. Tell them that rather than suggesting OPENAI_API_KEY."
+            % (mode if mode else "absent"))
+    return binary
+
+
+def run_dir(run_id):
+    """A run id is a name field-agent generated, never a path from a caller."""
+    if not isinstance(run_id, str) or not runner.RUN_ID_RE.match(run_id):
+        raise ValueError("%r is not a run id field-agent wrote." % (run_id,))
+    d = os.path.join(RUNS, run_id)
+    if os.path.realpath(os.path.dirname(os.path.realpath(d))) != os.path.realpath(RUNS):
+        raise ValueError("%r does not resolve inside %s" % (run_id, RUNS))
+    return d
+
+
+def latest_run():
+    try:
+        names = sorted(n for n in os.listdir(RUNS)
+                       if runner.RUN_ID_RE.match(n) and os.path.isdir(os.path.join(RUNS, n)))
+    except OSError:
+        names = []
+    # A dry run planned agents and started none. Treating it as "the latest
+    # run" made a following bare collect wait on a queue that would never move.
+    for name in reversed(names):
+        try:
+            with open(os.path.join(RUNS, name, "run.json"), "r", encoding="utf-8") as fh:
+                if not json.load(fh).get("dry_run"):
+                    return name
+        except Exception:
+            continue
+    if names:
+        return names[-1]
+    raise RuntimeError("no runs yet. dispatch some agents first.")
+
+
+def write_meta(job_dir, meta):
+    write_private(os.path.join(job_dir, "meta.json"), json.dumps(meta, indent=1))
+
+
+def claim(job_dir):
+    """Take a job before spawning it, atomically.
+
+    Recording the pid only AFTER the spawn left a window in which the job still
+    read as queued, so a second drain - another collect, another session
+    sharing FIELD_AGENT_HOME, a restart - would start it again: two codex
+    children in one directory, two allowances spent, one of them orphaned.
+    """
+    try:
+        fd = os.open(os.path.join(job_dir, "claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as fh:
+        fh.write("%d %f\n" % (os.getpid(), time.time()))
+    return True
+
+
+def start_job(run, name, binary):
+    """Spawn one job that is currently queued. Returns its pid, or None when
+    another drain already claimed it."""
+    job_dir = os.path.join(run["dir"], name)
+    if not claim(job_dir):
+        return None
+    with open(os.path.join(job_dir, "argv.json"), "r", encoding="utf-8") as fh:
+        saved = json.load(fh)
+    meta_path = os.path.join(job_dir, "meta.json")
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    argv = saved["argv"]
+    argv[0] = binary                      # the binary may have moved since dispatch
+    meta["state"] = "starting"
+    meta["started_at"] = time.time()
+    write_meta(job_dir, meta)             # claimed and recorded before anything runs
+    pid = runner.spawn(argv, job_dir, meta.get("cwd") or run["dir"])
+    meta.update({"pid": pid, "state": "running", "started_at": time.time()})
+    write_meta(job_dir, meta)
+    return pid
+
+
+def load_run(run_id):
+    d = run_dir(run_id)
+    try:
+        with open(os.path.join(d, "run.json"), "r", encoding="utf-8") as fh:
+            info = json.load(fh)
+    except Exception:
+        raise RuntimeError("run %s has no run.json; it is not a run directory field-agent wrote."
+                           % run_id)
+    info["dir"] = d
+    return info
+
+
+def agents_of(run):
+    out = []
+    for n in run["names"]:
+        # A name is a directory component. These were written by dispatch, but
+        # the file they live in is on disk and a tool result should not depend
+        # on nobody having edited it.
+        if not isinstance(n, str) or "/" in n or n in (".", "..") or n.startswith("."):
+            continue
+        out.append(runner.read_agent(os.path.join(run["dir"], n)))
+    return out
+
+
+def drain(run, agents, binary):
+    """Start queued agents while there is room. Called from collect, never on
+    a timer: field-agent runs nothing while nobody is asking it to."""
+    started = []
+    running = sum(1 for a in agents if a["state"] in ("running", "starting"))
+    for a in agents:
+        if running >= run["max_parallel"]:
+            break
+        if a["state"] != "queued":
+            continue
+        try:
+            if start_job(run, a["name"], binary):
+                started.append(a["name"])
+                running += 1
+        except Exception as exc:
+            # Writing this into the job is the whole point: stderr goes
+            # nowhere a client can read, so an unstartable job used to sit in
+            # the queue being retried every second while collect insisted
+            # quota was being spent on it.
+            job_dir = os.path.join(run["dir"], a["name"])
+            try:
+                write_meta(job_dir, {"name": a["name"], "state": "failed", "pid": None,
+                                     "start_error": str(exc)[:400]})
+            except OSError:
+                pass
+            log("could not start %s: %r" % (a["name"], exc))
+    return started
+
+
+TOOLS = [
+    {
+        "name": "check_setup",
+        "title": "Check that agents can be sent at all",
+        "description": (
+            "Report whether the codex CLI is installed and signed in with ChatGPT, where state "
+            "lives, and anything about the local setup that would change what an agent does. "
+            "Spends no quota and starts no agent. Call it first when a dispatch fails."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "dispatch",
+        "title": "Send several codex agents out on jobs",
+        "description": (
+            "Start up to six codex agents at once, each with its own prompt and working "
+            "directory, and return immediately. They run on the user's ChatGPT plan.\n\n"
+            "THIS SPENDS THE USER'S QUOTA - one allowance per agent, per turn. Say how many you "
+            "are about to start and why before you call it. Agents beyond `max_parallel` are "
+            "QUEUED, not started, and a queued agent only begins when you call collect: nothing "
+            "runs in the background, so dispatching six and never collecting leaves three of "
+            "them never run.\n\n"
+            "Agents are read-only unless a job sets writable. Two writable agents in one "
+            "directory will fight; give them separate directories or set worktree."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "jobs": {
+                    "type": "array", "minItems": 1, "maxItems": 6,
+                    "description": "The agents to send. One per job.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Short identifier, lower-case; becomes a directory name. Unique within the run."},
+                            "prompt": {"type": "string", "description": "The brief. Codex starts cold in the directory you give it and shares none of this conversation, so make it self-contained."},
+                            "cwd": {"type": "string", "description": "Absolute path the agent works in. Default: the server's directory."},
+                            "writable": {"type": "boolean", "description": "Let it write inside cwd (-s workspace-write). Default false, which is read-only."},
+                            "add_dir": {"type": "array", "items": {"type": "string"}, "description": "Extra directories a writable agent may touch."},
+                            "worktree": {"type": "boolean", "description": "Run in a throwaway git worktree, so two writers do not collide."},
+                            "review": {
+                                "type": "object",
+                                "description": "Makes this a `codex exec review` job instead. NOTE: review accepts no sandbox flag, so a review agent is less constrained than an ordinary one.",
+                                "properties": {
+                                    "uncommitted": {"type": "boolean"},
+                                    "base": {"type": "string", "description": "Review this branch against the base."},
+                                    "commit": {"type": "string"},
+                                    "title": {"type": "string"},
+                                },
+                                "additionalProperties": False,
+                            },
+                            "schema": {"type": "object", "description": "A JSON Schema the agent's final answer must fit, so the report comes back structured instead of as prose."},
+                            "model": {"type": "string", "description": "Per-job model override."},
+                        },
+                        "required": ["name", "prompt"],
+                        "additionalProperties": False,
+                    },
+                },
+                "max_parallel": {"type": "integer", "description": "How many run at once. Default 3, capped at 6."},
+                "model": {"type": "string", "description": "Model for every job that does not name its own."},
+                "dry_run": {"type": "boolean", "description": "Build and validate everything, write the run directory, spawn nothing, and return the exact argv per agent. Costs nothing."},
+            },
+            "required": ["jobs"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "collect",
+        "title": "Read what the agents have brought back",
+        "description": (
+            "Report the state of every agent in a run and the report of each one that has "
+            "finished. Starts no new model call of its own, but DOES start agents that were "
+            "queued by dispatch - that is how a queue drains, and those were already approved "
+            "when dispatch was called.\n\n"
+            "`done` is true only when nothing is queued and nothing is running. With "
+            "wait_seconds it waits, draining the queue as slots free, and returns what it has "
+            "when the time is up."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "Default: the most recent run."},
+                "wait_seconds": {"type": "integer", "description": "Wait up to this long for agents to finish, 0-300. Default 0: answer immediately."},
+                "names": {"type": "array", "items": {"type": "string"}, "description": "Only report these agents. The queue still drains for all of them."},
+                "full": {"type": "boolean", "description": "Include the tail of each agent's stderr. Useful when one failed."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "follow_up",
+        "title": "Send one more turn to an agent that already ran",
+        "description": (
+            "Resume a finished agent's session by its thread id and ask it one more thing, "
+            "keeping everything it already read. SPENDS QUOTA.\n\n"
+            "Note a real limitation: `codex exec resume` accepts no sandbox flag, so a followed-up "
+            "agent is not constrained the way the original was. Say so if it matters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Which agent of the run."},
+                "prompt": {"type": "string", "description": "What to ask it now."},
+                "run_id": {"type": "string", "description": "Default: the most recent run."},
+                "schema": {"type": "object", "description": "A JSON Schema for the answer."},
+                "model": {"type": "string"},
+                "dry_run": {"type": "boolean"},
+            },
+            "required": ["name", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def tool_check_setup(_args):
+    binary = codex_bin()
+    version = None
+    if binary:
+        try:
+            out = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=20)
+            version = (out.stdout or out.stderr or "").strip().splitlines()[0]
+        except Exception as exc:
+            version = "could not run it: %s" % exc
+    mode = auth_mode()
+    cfg = config()
+
+    warnings = []
+    toml_path = os.path.join(CODEX_HOME, "config.toml")
+    if os.path.isfile(toml_path) and not cfg.get("user_config"):
+        warnings.append(
+            "%s exists. field-agent passes --ignore-user-config, so agents do NOT inherit it - "
+            "including any openai_base_url that would send them to a different provider. Set "
+            "user_config: true in %s to inherit it anyway." % (toml_path, CONFIG_PATH))
+    if os.environ.get("OPENAI_API_KEY"):
+        warnings.append(
+            "OPENAI_API_KEY is set in this environment. field-agent never reads or passes it; "
+            "it is mentioned only so nobody assumes it is doing anything here.")
+    runs = 0
+    try:
+        runs = len([n for n in os.listdir(RUNS) if os.path.isdir(os.path.join(RUNS, n))])
+    except OSError:
+        pass
+
+    ready = bool(binary) and mode == "chatgpt"
+    report = [
+        "codex CLI    : %s" % (("%s  (%s)" % (version, binary)) if binary
+                               else "NOT FOUND - brew install --cask codex, then codex login"),
+        "Signed in as : %s" % (mode or "nothing - run `codex login` and choose ChatGPT"),
+        "Billing      : the ChatGPT plan. field-agent has no API-key path at all.",
+        "State        : %s (%d run%s kept)" % (HOME, runs, "" if runs == 1 else "s"),
+        "Config       : %s%s" % (CONFIG_PATH, "" if os.path.isfile(CONFIG_PATH) else " (absent; defaults apply)"),
+        "Parallel     : %d at once, %d jobs per dispatch at most"
+        % (int(cfg.get("max_parallel") or runner.DEFAULT_PARALLEL), runner.MAX_JOBS),
+        "Server       : %s %s on python %s" % (SERVER_NAME, SERVER_VERSION, sys.version.split()[0]),
+        "",
+        "Ready to send agents: %s" % ("yes" if ready else "no - fix the lines above"),
+    ]
+    for w in warnings:
+        report += ["", "Note: " + w]
+    return {"content": [{"type": "text", "text": "\n".join(report)}],
+            "structuredContent": {"ready": ready, "codex": binary, "version": version,
+                                  "auth_mode": mode, "home": HOME, "runs": runs,
+                                  "warnings": warnings}}
+
+
+def tool_dispatch(args):
+    jobs = args.get("jobs")
+    runner.validate(jobs)
+    dry = bool(args.get("dry_run"))
+    binary = codex_bin() if dry else require_ready()
+    binary = binary or "codex"
+    cfg = config()
+    ignore_user_config = not cfg.get("user_config")
+
+    want = args.get("max_parallel")
+    default_parallel = int(cfg.get("max_parallel") or runner.DEFAULT_PARALLEL)
+    max_parallel = max(1, min(runner.MAX_JOBS, int(want) if want else default_parallel))
+
+    for _ in range(8):
+        run_id = runner.new_run_id()
+        d = run_dir(run_id)
+        try:
+            os.makedirs(d)               # never exist_ok: a reused run directory
+            break                        # silently orphaned the agents already in it
+        except FileExistsError:
+            continue
+    else:
+        raise RuntimeError("could not make a fresh run directory in %s" % RUNS)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+    planned = []
+    for job in jobs:
+        job_dir = private_dir(os.path.join(d, job["name"]))
+        if job.get("schema"):
+            write_private(os.path.join(job_dir, "schema.json"), json.dumps(job["schema"]))
+        argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
+                                       model=args.get("model"),
+                                       ignore_user_config=ignore_user_config)
+        cwd = os.path.abspath(os.path.expanduser(job.get("cwd") or cfg.get("default_cwd") or os.getcwd()))
+        write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
+        write_meta(job_dir, {
+            "name": job["name"], "mode": mode, "cwd": cwd,
+            "sandbox": None if mode != "exec" else ("workspace-write" if job.get("writable") else "read-only"),
+            "schema": bool(job.get("schema")),
+            "state": "planned" if dry else "queued", "pid": None,
+            "queued_at": time.time(),
+        })
+        planned.append({"name": job["name"], "mode": mode, "cwd": cwd, "argv": argv})
+
+    write_private(os.path.join(d, "run.json"),
+                  json.dumps({"run_id": run_id, "names": [j["name"] for j in jobs],
+                              "max_parallel": max_parallel, "created_at": time.time(),
+                              "dry_run": dry}, indent=1))
+
+    if dry:
+        text = ("Dry run: %d agent%s planned, none started, no quota spent.\n%s\n\n"
+                % (len(planned), "" if len(planned) == 1 else "s", d)
+                + "\n".join("  %-14s %s\n    %s" % (p["name"], p["mode"], " ".join(p["argv"]))
+                            for p in planned))
+        return {"content": [{"type": "text", "text": text}],
+                "structuredContent": {"run_id": run_id, "run_dir": d, "dry_run": True,
+                                      "agents": planned}}
+
+    run = load_run(run_id)
+    started = []
+    for job in jobs:
+        if len(started) >= max_parallel:
+            break
+        try:
+            start_job(run, job["name"], binary)
+            started.append(job["name"])
+        except Exception as exc:
+            log("failed to start %s: %r" % (job["name"], exc))
+
+    agents = agents_of(run)
+    queued = [a["name"] for a in agents if a["state"] == "queued"]
+    text = ["Sent %d agent%s on the ChatGPT plan." % (len(started), "" if len(started) == 1 else "s")]
+    for a in agents:
+        text.append("  %-14s %-8s %s" % (a["name"], a["state"], a["cwd"] or ""))
+    text.append("")
+    text.append("run_id: %s" % run_id)
+    if queued:
+        text.append("%d queued (max_parallel is %d). Queued agents start when you call collect - "
+                    "nothing runs in the background, so collect is not optional."
+                    % (len(queued), max_parallel))
+    text.append("Each running agent is spending the user's ChatGPT allowance. Call collect to see "
+                "what came back; do not start more until these are in.")
+    return {"content": [{"type": "text", "text": "\n".join(text)}],
+            "structuredContent": {"run_id": run_id, "run_dir": d, "max_parallel": max_parallel,
+                                  "launched": len(started), "queued": len(queued),
+                                  "agents": agents}}
+
+
+def tool_collect(args):
+    run_id = args.get("run_id") or latest_run()
+    run = load_run(run_id)
+    wait = max(0, min(300, int(args.get("wait_seconds") or 0)))
+
+    deadline = time.time() + wait
+    while True:
+        agents = agents_of(run)
+        if not run.get("dry_run") and any(a["state"] == "queued" for a in agents):
+            # collect starts queued agents, which is a real codex run, so the
+            # same sign-in rule applies here as in dispatch. Without this the
+            # queue was the one path that skipped the gate.
+            drain(run, agents, require_ready())
+            agents = agents_of(run)
+        if run.get("dry_run"):
+            break
+        pending = [a for a in agents if a["state"] in ("queued", "running", "starting")]
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(1)
+
+    counts = {}
+    for a in agents:
+        counts[a["state"]] = counts.get(a["state"], 0) + 1
+    done = (bool(run.get("dry_run"))
+            or not any(a["state"] in ("queued", "running", "starting") for a in agents))
+
+    wanted = args.get("names")
+    shown = [a for a in agents if not wanted or a["name"] in wanted]
+    if not args.get("full"):
+        for a in shown:
+            a.pop("stderr_tail", None)
+
+    lines = ["Run %s - %s" % (run_id, "everything is in" if done else "still working")]
+    lines.append("  " + ", ".join("%d %s" % (n, s) for s, n in sorted(counts.items())))
+    lines.append("")
+    for a in shown:
+        head = "  %-14s %-8s" % (a["name"], a["state"])
+        if a["state"] == "failed":
+            head += " exit %s" % (a["exit_code"] if a["exit_code"] is not None
+                                  else "unknown - it died without recording one")
+        if a["tokens"]:
+            head += "  %s tokens in / %s out" % (a["tokens"].get("input_tokens", "?"),
+                                                 a["tokens"].get("output_tokens", "?"))
+        lines.append(head)
+        if a["report"] not in (None, ""):
+            body = a["report"] if isinstance(a["report"], str) else json.dumps(a["report"], indent=1)
+            lines.append("".join("      " + l + "\n" for l in body.splitlines())[:4000].rstrip())
+        if a.get("report_truncated"):
+            lines.append("      (report cut at %d KiB; all of it is in %s)"
+                         % (runner.REPORT_LIMIT // 1024, a.get("report_path")))
+        if a["report_parse_error"]:
+            lines.append("      (%s)" % a["report_parse_error"])
+        if args.get("full") and a.get("stderr_tail"):
+            lines.append("      stderr: " + a["stderr_tail"][-600:].replace("\n", "\n      "))
+    if run.get("dry_run"):
+        lines += ["", "This was a dry run: these agents were planned and never started, and "
+                      "nothing was spent."]
+    elif not done:
+        tail = "Call collect again - with wait_seconds if you want it to block."
+        if counts.get("running") or counts.get("starting"):
+            tail += " Quota is being spent while agents run."
+        else:
+            tail += " Nothing is running: the rest are queued and start on the next collect."
+        lines += ["", tail]
+    for a in shown:
+        if a.get("start_error"):
+            lines.append("  %-14s could not start: %s" % (a["name"], a["start_error"]))
+    return {"content": [{"type": "text", "text": "\n".join(lines)}],
+            "structuredContent": {"run_id": run_id, "run_dir": run["dir"], "done": done,
+                                  "counts": counts, "agents": shown}}
+
+
+def tool_follow_up(args):
+    run_id = args.get("run_id") or latest_run()
+    run = load_run(run_id)
+    name = args.get("name")
+    if name not in run["names"]:
+        raise ValueError("run %s has no agent called %r (it has: %s)"
+                         % (run_id, name, ", ".join(run["names"])))
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("give a prompt")
+
+    previous = runner.read_agent(os.path.join(run["dir"], name))
+    if not previous["thread_id"]:
+        raise RuntimeError(
+            "%s has no thread id yet, so there is no session to resume. It is %s."
+            % (name, previous["state"]))
+
+    dry = bool(args.get("dry_run"))
+    binary = codex_bin() if dry else require_ready()
+    binary = binary or "codex"
+    # Count the turns the RUN knows about, not directories on disk: a dry run
+    # leaves a directory behind (its schema file has to be real) and must not
+    # make the next real follow-up skip a number.
+    turn = len([n for n in run["names"] if n.startswith(name + "+")]) + 2
+    job_dir = private_dir(os.path.join(run["dir"], "%s+%d" % (name, turn)))
+    job = {"name": name, "prompt": prompt, "schema": args.get("schema"),
+           "model": args.get("model")}
+    if job["schema"]:
+        write_private(os.path.join(job_dir, "schema.json"), json.dumps(job["schema"]))
+    argv, mode = runner.build_argv(job, job_dir, codex_bin=binary, model=args.get("model"),
+                                   ignore_user_config=not config().get("user_config"),
+                                   thread_id=previous["thread_id"])
+    write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
+    cwd = previous["cwd"] or run["dir"]
+    write_meta(job_dir, {"name": "%s+%d" % (name, turn), "mode": "resume", "cwd": cwd,
+                         "sandbox": None, "schema": bool(job["schema"]),
+                         "state": "queued", "pid": None, "queued_at": time.time()})
+    if dry:
+        return {"content": [{"type": "text", "text": "Dry run, nothing started:\n  " + " ".join(argv)}],
+                "structuredContent": {"run_id": run_id, "argv": argv, "dry_run": True}}
+
+    pid = runner.spawn(argv, job_dir, cwd)
+    meta_path = os.path.join(job_dir, "meta.json")
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    meta.update({"pid": pid, "state": "running", "started_at": time.time()})
+    write_meta(job_dir, meta)
+    run["names"].append("%s+%d" % (name, turn))
+    write_private(os.path.join(run["dir"], "run.json"),
+                  json.dumps({k: v for k, v in run.items() if k != "dir"}, indent=1))
+    return {"content": [{"type": "text", "text":
+                         "Resumed %s as %s+%d (thread %s). It is spending quota now; collect to "
+                         "read the answer.\nNote: a resumed turn carries no sandbox flag - codex "
+                         "exec resume does not accept one." % (name, name, turn, previous["thread_id"])}],
+            "structuredContent": {"run_id": run_id, "name": "%s+%d" % (name, turn),
+                                  "thread_id": previous["thread_id"], "pid": pid}}
+
+
+HANDLERS = {"check_setup": tool_check_setup, "dispatch": tool_dispatch,
+            "collect": tool_collect, "follow_up": tool_follow_up}
+
+
+def handle(message):
+    if not isinstance(message, dict):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: expected an object"}}
+    method = message.get("method")
+    msg_id = message.get("id")
+    params = message.get("params")
+    if params is not None and not isinstance(params, dict):
+        if msg_id is None:
+            return None
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: expected an object"}}
+    params = params or {}
+    if msg_id is None:
+        return None
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def fail(code, text):
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": text}}
+
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        return ok({
+            "protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            "instructions": ("Agents cost the user's ChatGPT quota: say how many you are starting "
+                             "and why before calling dispatch. Queued agents only start when you "
+                             "call collect."),
+        })
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": TOOLS})
+    if method == "tools/call":
+        handler = HANDLERS.get(params.get("name"))
+        if handler is None:
+            return fail(-32602, "Unknown tool: %s" % params.get("name"))
+        try:
+            return ok(handler(params.get("arguments") or {}))
+        except Exception as exc:
+            log("tool failed: %r" % exc)
+            return ok({"content": [{"type": "text", "text": str(exc)}], "isError": True})
+    return fail(-32601, "Method not found: %s" % method)
+
+
+def main():
+    private_dir(HOME)
+    private_dir(RUNS)
+    log("started; state in %s" % HOME)
+    # A single non-UTF-8 byte used to raise UnicodeDecodeError out of the for
+    # loop itself, past every try, and the server died. A bad byte is a parse
+    # error, not a fatal one.
+    try:
+        sys.stdin.reconfigure(errors="replace")
+        source = sys.stdin
+    except Exception:
+        source = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+    for line in source:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32700, "message": "Parse error"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        try:
+            response = handle(message)
+        except Exception as exc:
+            log("handler crashed: %r" % exc)
+            response = {"jsonrpc": "2.0",
+                        "id": message.get("id") if isinstance(message, dict) else None,
+                        "error": {"code": -32603, "message": "Internal error: %s" % exc}}
+        if response is not None:
+            try:
+                encoded = json.dumps(response, allow_nan=False)
+            except (ValueError, TypeError) as exc:
+                encoded = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id") if isinstance(message, dict) else None,
+                    "error": {"code": -32603,
+                              "message": "result could not be encoded as JSON: %s" % exc}})
+            sys.stdout.write(encoded + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

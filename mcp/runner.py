@@ -1,0 +1,406 @@
+"""
+Launching codex agents and reading back what they did.
+
+Separated from the MCP server so the awkward parts - argv construction, job
+validation, reading a half-finished run off disk - can be tested without a
+protocol handshake, and so the facts this file encodes have one home.
+
+Everything here was established by running codex-cli 0.172.0, not by reading
+documentation. Where a rule exists because something failed, the comment says
+what failed.
+
+Zero dependencies: Python 3.8+ standard library only.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+MAX_JOBS = 6
+DEFAULT_PARALLEL = 3
+SANDBOXES = {"read-only", "workspace-write"}
+
+# Flags that hand an agent more power than a human is watching it with. A
+# caller cannot pass arbitrary flags, so this is defence in depth rather than
+# a filter, but the list is here to be read.
+# Whole argv ELEMENTS, never substrings, and never checked against the prompt:
+# a crew sent to review security writes "--yolo" in its brief all the time, and
+# an earlier version refused those jobs outright.
+NEVER = frozenset((
+    "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+    "--yolo", "--full-auto", "--remote", "--remote-auth-token-env",
+    "--ask-for-approval", "-a", "-c", "--config", "--profile", "-p",
+))
+NEVER_VALUES = frozenset(("danger-full-access",))
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+STALE_AFTER = 12 * 3600      # a "running" agent older than this with no exit is gone
+REPORT_LIMIT = 64 * 1024     # of an agent's report, into a tool result
+
+
+def check_flags(argv):
+    """Refuse a flag nobody asked for. Called on the FLAGS, before the prompt
+    is appended, and again in spawn() on whatever was read back off disk."""
+    for part in argv:
+        head = part.split("=", 1)[0]
+        if head in NEVER or part in NEVER_VALUES:
+            raise Invalid("refusing to pass %s" % part)
+
+# `codex exec resume` and `codex exec review` take a SMALLER flag set than
+# `codex exec`. Passing -s to resume is a usage error, exit 2, before any
+# model call - measured, not assumed.
+NO_SANDBOX_MODES = ("review", "resume")
+
+
+class Invalid(Exception):
+    """The caller asked for something that cannot be built. Nothing is spawned."""
+
+
+def validate(jobs, hard_cap=MAX_JOBS):
+    if not isinstance(jobs, list) or not jobs:
+        raise Invalid("give at least one job")
+    if len(jobs) > hard_cap:
+        raise Invalid(
+            "%d jobs asked for, %d is the cap. The limit is economic, not technical: every "
+            "agent spends the ChatGPT quota you already pay for, and a fan-out nobody meant "
+            "to start is the expensive kind of mistake." % (len(jobs), hard_cap))
+    seen = set()
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise Invalid("each job must be an object")
+        name = job.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise Invalid("job name %r is not usable: lower-case letters, digits, - and _, "
+                          "up to 32 characters. It becomes a directory name." % (name,))
+        if name in seen:
+            raise Invalid("two jobs are both called %r" % name)
+        seen.add(name)
+        if not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
+            raise Invalid("job %r has no prompt" % name)
+        cwd = job.get("cwd")
+        if cwd is not None:
+            if not isinstance(cwd, str) or not os.path.isdir(os.path.expanduser(cwd)):
+                raise Invalid("job %r: cwd is not a directory: %s" % (name, cwd))
+        review = job.get("review")
+        if review is not None:
+            if not isinstance(review, dict):
+                raise Invalid("job %r: review must be an object" % name)
+            picked = [k for k in ("uncommitted", "base", "commit") if review.get(k)]
+            if not picked:
+                raise Invalid(
+                    "job %r: review needs one of uncommitted, base or commit. An empty review "
+                    "block used to build an ordinary agent instead, which spends the same quota "
+                    "on the wrong kind of turn." % name)
+            if len(picked) > 1:
+                raise Invalid("job %r: review takes one of uncommitted, base or commit, not %s"
+                              % (name, " and ".join(picked)))
+            if job.get("writable") or job.get("add_dir"):
+                raise Invalid(
+                    "job %r: a review job cannot take writable or add_dir. `codex exec review` "
+                    "accepts no --sandbox at all, so field-agent refuses rather than quietly "
+                    "dropping the flag and letting you believe it applied." % name)
+        schema = job.get("schema")
+        if schema is not None and not isinstance(schema, dict):
+            raise Invalid("job %r: schema must be a JSON Schema object" % name)
+        add_dir = job.get("add_dir")
+        if add_dir is not None:
+            if not isinstance(add_dir, list) or not all(isinstance(d, str) for d in add_dir):
+                raise Invalid("job %r: add_dir must be a list of paths" % name)
+            for d in add_dir:
+                if not os.path.isdir(os.path.expanduser(d)):
+                    raise Invalid("job %r: add_dir entry is not a directory: %s" % (name, d))
+    return True
+
+
+def build_argv(job, job_dir, codex_bin="codex", model=None, ignore_user_config=True,
+               thread_id=None):
+    """The exact argv for one agent.
+
+    Order matters in two places and both were learned the hard way:
+      * every flag goes BEFORE the subcommand's positionals, or clap exits 2;
+      * a literal `--` goes before the prompt, because -i/--image is variadic
+        and will otherwise swallow the prompt as a filename.
+    """
+    review = job.get("review")
+    mode = "resume" if thread_id else ("review" if review is not None else "exec")
+
+    argv = [codex_bin, "exec"]
+    if mode == "review":
+        argv.append("review")
+    elif mode == "resume":
+        argv.append("resume")
+
+    # Outside a git repository codex refuses to start at all without this.
+    argv.append("--skip-git-repo-check")
+    # --json gives the event stream (thread id, usage); -o gives the final
+    # message as a file. They carry different things, so field-agent takes both.
+    argv += ["--json", "-o", os.path.join(job_dir, "final.txt")]
+
+    if ignore_user_config:
+        # The user's ~/.codex/config.toml can point openai_base_url at a local
+        # provider; on this machine it does, and ollama is listening. For an
+        # unattended fan-out, silently running somewhere else is worse than
+        # losing the user's model preference - which field-agent's own config
+        # can set back.
+        argv.append("--ignore-user-config")
+
+    if mode != "resume" and not review:
+        sandbox = "workspace-write" if job.get("writable") else "read-only"
+        argv += ["-s", sandbox]
+        for d in job.get("add_dir") or []:
+            argv += ["--add-dir", os.path.abspath(os.path.expanduser(d))]
+
+    if job.get("worktree"):
+        argv.append("--worktree")
+
+    chosen = job.get("model") or model
+    if chosen:
+        argv += ["-m", str(chosen)]
+
+    if job.get("schema"):
+        argv += ["--output-schema", os.path.join(job_dir, "schema.json")]
+
+    if mode == "review":
+        if review.get("uncommitted"):
+            argv.append("--uncommitted")
+        elif review.get("base"):
+            argv += ["--base", str(review["base"])]
+        elif review.get("commit"):
+            argv += ["--commit", str(review["commit"])]
+        if review.get("title"):
+            argv += ["--title", str(review["title"])]
+
+    if mode == "resume":
+        if not UUID_RE.match(str(thread_id)):
+            raise Invalid("that is not a session id: %r. field-agent will not put an "
+                          "unrecognised string where codex expects one." % (thread_id,))
+        argv.append(str(thread_id))
+
+    check_flags(argv)                     # flags only: the prompt is not a flag
+    argv += ["--", job["prompt"]]
+    return argv, mode
+
+
+def spawn(argv, job_dir, cwd):
+    """Start one agent, detached enough to outlive this tool call.
+
+    stdin is /dev/null and never anything else: codex exec reads stdin whenever
+    it is not a TTY, even when the prompt came in as an argument, and waits for
+    an EOF that a parent's pipe never sends. That is a hang with no output and
+    no timeout, and it is the single worst way to drive this CLI.
+
+    The exit code is recorded by a one-line sh wrapper because the child
+    outlives the process that started it, so nobody is left to wait() for it.
+    The wrapper passes argv through untouched - every element stays its own
+    argv entry, so a prompt full of quotes is not a quoting problem.
+    """
+    check_flags(argv[1:])   # argv came off disk; trust it again, not still
+    # Append, never truncate: if a second writer ever reaches this directory,
+    # the first child's thread.started line must survive, because follow_up
+    # needs it and a lost session cannot be recovered.
+    events = open(os.path.join(job_dir, "events.jsonl"), "ab")
+    errlog = open(os.path.join(job_dir, "stderr.log"), "ab")
+    exit_path = os.path.join(job_dir, "exit")
+    wrapper = 'st=0; "$@" || st=$?; printf %s "$st" > "$0"'
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", wrapper, exit_path] + argv,
+            cwd=cwd, stdin=subprocess.DEVNULL, stdout=events, stderr=errlog,
+            start_new_session=True)
+    finally:
+        events.close()
+        errlog.close()
+    return proc.pid
+
+
+def _started_before(pid, when):
+    """True when this pid's process began before `when`, i.e. it is not ours.
+
+    Asked only of agents that have been running a while: a pid cannot have been
+    recycled in the seconds after we spawned it, and the case this exists for -
+    a reboot leaving a stale pid in an old meta.json - is always old.
+    """
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="],
+                             stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=10)
+        stamp = (out.stdout or "").strip()
+        if not stamp:
+            return True            # no such process at all
+        began = time.mktime(time.strptime(stamp))
+        return began < when - 2
+    except Exception:
+        return False               # cannot tell: do not call a live agent dead
+
+
+def alive(pid, started_at=None):
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError):
+        return False
+    if started_at and (time.time() - started_at) > 60:
+        if _started_before(pid, started_at):
+            return False
+    return True
+
+
+def stop(pid):
+    """SIGTERM the whole group, because codex spawns children of its own."""
+    try:
+        os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+        return True
+    except Exception:
+        return False
+
+
+def _reject_constant(name):
+    raise ValueError("non-finite number %r in the event stream" % name)
+
+
+def read_events(path):
+    """thread_id and token usage, from the JSONL event stream.
+
+    A partially written last line is expected while an agent is mid-turn and
+    is skipped rather than raised on.
+    """
+    out = {"thread_id": None, "tokens": None, "turns": 0}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    # Strict: NaN and Infinity are valid to Python's parser and
+                    # invalid JSON to everyone else, including the client we
+                    # would then be writing them to.
+                    ev = json.loads(line, parse_constant=_reject_constant)
+                except ValueError:
+                    continue
+                kind = ev.get("type")
+                if kind == "thread.started" and not out["thread_id"]:
+                    out["thread_id"] = ev.get("thread_id")
+                elif kind == "turn.completed":
+                    out["turns"] += 1
+                    if isinstance(ev.get("usage"), dict):
+                        out["tokens"] = ev["usage"]
+    except OSError:
+        pass
+    return out
+
+
+def read_agent(job_dir):
+    """Everything knowable about one agent from its directory alone.
+
+    collect() is a pure function of this tree, which is what makes the whole
+    thing testable without codex and recoverable after a restart.
+    """
+    def slurp(name, limit=None):
+        try:
+            with open(os.path.join(job_dir, name), "r", encoding="utf-8", errors="replace") as fh:
+                data = fh.read()
+            return data[-limit:] if limit else data
+        except OSError:
+            return None
+
+    meta = {}
+    try:
+        with open(os.path.join(job_dir, "meta.json"), "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except Exception:
+        pass
+
+    exit_raw = slurp("exit")
+    exit_code = None
+    if exit_raw is not None and exit_raw.strip().isdigit():
+        exit_code = int(exit_raw.strip())
+
+    pid = meta.get("pid")
+    declared = meta.get("state")
+    started_at = meta.get("started_at")
+    if exit_code is not None:
+        state = "done" if exit_code == 0 else "failed"
+    elif declared == "failed":
+        state = "failed"                 # a start that could not happen at all
+    elif declared == "planned":
+        state = "planned"                # a dry run: nothing was ever going to start
+    elif declared in ("queued", None) and not pid:
+        state = "queued"
+    elif declared == "starting" and not pid:
+        # Claimed but not yet recorded. Only a crash in that window leaves it
+        # here, and only for a moment; past the window it is simply gone.
+        state = "starting" if (started_at and time.time() - started_at < 120) else "failed"
+    elif alive(pid, started_at):
+        # An agent cannot run forever. If it looks alive long past any plausible
+        # turn, the pid has been recycled and nobody is coming back.
+        state = ("failed" if (started_at and time.time() - started_at > STALE_AFTER)
+                 else "running")
+    else:
+        # Started, no longer running, and no exit record: the machine or the
+        # process died between the two. Reporting this as "running" forever is
+        # the lie; reporting it as failed with an unknown code is the truth.
+        state = "failed" if pid else "queued"
+
+    ev = read_events(os.path.join(job_dir, "events.jsonl"))
+    # An agent's report is whatever it decided to write. It goes into a tool
+    # result, so it gets a ceiling; the whole thing stays on disk either way.
+    report = slurp("final.txt", REPORT_LIMIT)
+    truncated = False
+    try:
+        truncated = os.path.getsize(os.path.join(job_dir, "final.txt")) > REPORT_LIMIT
+    except OSError:
+        pass
+    parsed, parse_error = report, None
+    if report is not None and meta.get("schema"):
+        try:
+            parsed = json.loads(report)
+        except ValueError as exc:
+            parsed, parse_error = report, "the agent's output is not valid JSON: %s" % exc
+
+    started, ended = meta.get("started_at"), None
+    try:
+        ended = os.path.getmtime(os.path.join(job_dir, "exit"))
+    except OSError:
+        pass
+
+    return {
+        "name": meta.get("name") or os.path.basename(job_dir),
+        "state": state,
+        "mode": meta.get("mode"),
+        "cwd": meta.get("cwd"),
+        "sandbox": meta.get("sandbox"),
+        "pid": pid,
+        "exit_code": exit_code,
+        "thread_id": ev["thread_id"],
+        "turns": ev["turns"],
+        "tokens": ev["tokens"],
+        "report": parsed,
+        "report_parse_error": parse_error,
+        "report_truncated": truncated,
+        "report_path": os.path.join(job_dir, "final.txt") if report is not None else None,
+        "start_error": meta.get("start_error"),
+        "duration_s": round(ended - started, 1) if (started and ended) else None,
+        "stderr_tail": slurp("stderr.log", 2000),
+    }
+
+
+RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+
+
+def new_run_id(now=None):
+    """Sortable by time, unique by chance.
+
+    The first version used the server's own pid as the suffix, which is
+    constant for its lifetime: two dispatches in the same second produced the
+    same id, the second overwrote the first's run.json, and the first run's
+    agents became invisible while still spending quota. Random bytes, and the
+    caller creates the directory without exist_ok.
+    """
+    t = time.localtime(now if now is not None else time.time())
+    return time.strftime("%Y%m%d-%H%M%S", t) + "-" + os.urandom(3).hex()

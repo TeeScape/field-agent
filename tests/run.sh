@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# field-agent's suite. No network, no model, no quota: every agent here is
+# tests/fake-codex, which writes the same event stream real codex does and
+# refuses to run if its stdin is not /dev/null.
+set -uo pipefail
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SERVER="$ROOT/mcp/field-agent-server.py"
+FAKE="$ROOT/tests/fake-codex"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/fa-work.XXXXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+pass=0; fail=0
+
+ok()  { printf '  \033[32mok\033[0m   %s\n' "$1"; pass=$((pass+1)); }
+bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; [ $# -gt 1 ] && printf '         %s\n' "$2"; fail=$((fail+1)); }
+has()   { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "expected [$3] in [${2:0:200}]";; esac; }
+hasnt() { case "$2" in *"$3"*) bad "$1" "did NOT expect [$3]";; *) ok "$1";; esac; }
+jhas() {
+  local got
+  got=$(printf '%s' "$2" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception as e: print('BADJSON',e); raise SystemExit
+print(bool($3))" 2>&1)
+  case "$got" in True) ok "$1";; *) bad "$1" "[$3] -> $got  for ${2:0:200}";; esac
+}
+
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+HOMEDIR="$WORK/home"; mkdir -p "$HOMEDIR"
+CODEXHOME="$WORK/codex"; mkdir -p "$CODEXHOME"
+printf '{"auth_mode":"chatgpt","tokens":{}}' > "$CODEXHOME/auth.json"
+
+rpc() {
+  printf '%s\n' "$@" | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" \
+    FIELD_AGENT_CODEX_BIN="$FAKE" python3 "$SERVER" 2>/dev/null
+}
+call() { # name, json-arguments  -> last line of output
+  rpc "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" | tail -1
+}
+
+echo "protocol"
+r=$(rpc "$INIT" | tail -1)
+jhas "initialize echoes the asked version"  "$r" "d['result']['protocolVersion']=='2025-06-18'"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | tail -1)
+jhas "four tools are listed"                "$r" "sorted(t['name'] for t in d['result']['tools'])==['check_setup','collect','dispatch','follow_up']"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}' | tail -1)
+jhas "an unknown tool is a protocol error"  "$r" "d['error']['code']==-32602"
+r=$(rpc 'not json') ; jhas "malformed JSON is a parse error" "$(printf '%s' "$r" | tail -1)" "d['error']['code']==-32700"
+r=$(rpc '[1,2]')    ; jhas "a JSON array is an invalid request" "$(printf '%s' "$r" | tail -1)" "d['error']['code']==-32600"
+r=$(rpc "$INIT" '{"jsonrpc":"2.0","method":"notifications/initialized"}' | wc -l | tr -d ' ')
+has "a notification gets no reply"          "$r" "1"
+
+echo
+echo "stdout carries protocol and nothing else"
+out=$(rpc "$INIT" \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"a\",\"prompt\":\"hi\",\"cwd\":\"$WORK\"}]}}}" \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"collect","arguments":{"wait_seconds":5}}}')
+r=$(printf '%s' "$out" | python3 -c "
+import json,sys
+bad=[]
+for l in sys.stdin.read().splitlines():
+    if not l.strip(): continue
+    try:
+        d=json.loads(l)
+        if d.get('jsonrpc')!='2.0': bad.append(l[:60])
+    except Exception: bad.append(l[:60])
+print('clean' if not bad else 'DIRTY: %r' % bad[:2])")
+has "every stdout line IS a JSON-RPC message" "$r" "clean"
+# The child writes thread.started to ITS stdout. If the server ever let a
+# child share its stdout, that line would land in the protocol stream - which
+# the previous version of this check, looking for a stderr-only string, could
+# never have seen.
+hasnt "no child event line reaches our stdout" "$out" "thread.started"
+hasnt "nor anything the child logged"          "$out" "a fake agent ran"
+
+echo
+echo "the argv contract, via dry_run - nothing spawned, nothing spent"
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"plain\",\"prompt\":\"look\",\"cwd\":\"$WORK\"}]}")
+jhas "a plain job is read-only"             "$r" "'-s' in d['result']['structuredContent']['agents'][0]['argv'] and 'read-only' in d['result']['structuredContent']['agents'][0]['argv']"
+jhas "it skips the git repo check"          "$r" "'--skip-git-repo-check' in d['result']['structuredContent']['agents'][0]['argv']"
+jhas "it asks for both output forms"        "$r" "'--json' in d['result']['structuredContent']['agents'][0]['argv'] and '-o' in d['result']['structuredContent']['agents'][0]['argv']"
+jhas "the prompt comes after a bare --"     "$r" "d['result']['structuredContent']['agents'][0]['argv'][-2:]==['--','look']"
+jhas "the user's config is not inherited"   "$r" "'--ignore-user-config' in d['result']['structuredContent']['agents'][0]['argv']"
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"writer\",\"prompt\":\"fix\",\"writable\":true,\"cwd\":\"$WORK\"}]}")
+jhas "writable flips the sandbox"           "$r" "'workspace-write' in d['result']['structuredContent']['agents'][0]['argv']"
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"rev\",\"prompt\":\"review it\",\"cwd\":\"$WORK\",\"review\":{\"uncommitted\":true}}]}")
+jhas "a review job uses exec review"        "$r" "d['result']['structuredContent']['agents'][0]['argv'][1:3]==['exec','review']"
+jhas "and carries --uncommitted"            "$r" "'--uncommitted' in d['result']['structuredContent']['agents'][0]['argv']"
+jhas "and NO sandbox flag, which review rejects" "$r" "'-s' not in d['result']['structuredContent']['agents'][0]['argv']"
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"shaped\",\"prompt\":\"p\",\"cwd\":\"$WORK\",\"schema\":{\"type\":\"object\"}}]}")
+jhas "a schema becomes --output-schema"     "$r" "'--output-schema' in d['result']['structuredContent']['agents'][0]['argv']"
+r=$(printf '%s' "$r" | python3 -c "
+import json,sys
+p=json.load(sys.stdin)['result']['structuredContent']['agents'][0]['argv']
+i=p.index('--output-schema')
+print('wrote' if json.load(open(p[i+1]))=={'type':'object'} else 'missing')")
+has "and the schema file really exists"     "$r" "wrote"
+# A caller controls `model` and `add_dir`, so that is where a banned flag can
+# actually arrive. The old version grepped a response that never contained one
+# and passed happily with the whole guard deleted.
+for banned in --yolo --full-auto --dangerously-bypass-approvals-and-sandbox --remote; do
+  r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"a\",\"prompt\":\"p\",\"cwd\":\"$WORK\",\"model\":\"$banned\"}]}")
+  jhas "a model of $banned is refused" "$r" "d['result'].get('isError') is True and 'refusing to pass' in d['result']['content'][0]['text']"
+done
+# ...and the prompt is NOT a flag: a crew sent to review security writes these
+# words in its brief, and an earlier version refused the job for it.
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"a\",\"prompt\":\"check nobody passes --yolo or danger-full-access\",\"cwd\":\"$WORK\"}]}")
+jhas "but a prompt may say --yolo"          "$r" "d['result'].get('isError') is not True"
+
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"inert\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}")
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(python3 - "$HOMEDIR/runs/$RUN/inert" <<'MK'
+import json, os, sys
+d = sys.argv[1]
+meta = json.load(open(os.path.join(d, "meta.json")))
+print("planned" if meta["state"] == "planned" and meta["pid"] is None else "started",
+      "no-exit" if not os.path.exists(os.path.join(d, "exit")) else "EXITED",
+      "no-stderr" if not os.path.exists(os.path.join(d, "stderr.log")) else "RAN",
+      "no-claim" if not os.path.exists(os.path.join(d, "claim")) else "CLAIMED")
+MK
+)
+has "a dry run really starts nothing"       "$r" "planned no-exit no-stderr no-claim"
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":3}")
+jhas "and collect calls it done at once"    "$r" "d['result']['structuredContent']['done'] is True"
+has  "saying nothing was spent"             "$r" "nothing was spent"
+
+echo
+echo "it never reaches for an API key"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"dry_run\":true,\"jobs\":[{\"name\":\"a\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        OPENAI_API_KEY=sk-test-must-never-be-used python3 "$SERVER" 2>/dev/null | tail -1)  # leak-guard: allow (a fixture that must never be used)
+hasnt "the key never appears in a result"   "$r" "sk-test-must-never-be-used"  # leak-guard: allow (a fixture)
+jhas "and no argv carries it"               "$r" "not any('sk-test' in x for x in d['result']['structuredContent']['agents'][0]['argv'])"
+APIHOME="$WORK/codex-apikey"; mkdir -p "$APIHOME"
+printf '{"auth_mode":"apikey"}' > "$APIHOME/auth.json"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"a\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$APIHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "an api-key sign-in is refused"        "$r" "d['result'].get('isError') is True"
+hasnt "no export line is suggested"         "$r" "export OPENAI_API_KEY"
+hasnt "and no key shape is offered"         "$r" "sk-"
+jhas  "it points at codex login instead"    "$r" "'codex login' in d['result']['content'][0]['text']"
+jhas  "and says there is no API path"       "$r" "'no API-key path' in d['result']['content'][0]['text']"
+
+echo
+echo "what it refuses to build"
+jhas "no jobs at all"          "$(call dispatch '{"jobs":[]}')"  "d['result'].get('isError') is True"
+jhas "more than six jobs"      "$(call dispatch '{"jobs":[{"name":"a","prompt":"p"},{"name":"b","prompt":"p"},{"name":"c","prompt":"p"},{"name":"d","prompt":"p"},{"name":"e","prompt":"p"},{"name":"f","prompt":"p"},{"name":"g","prompt":"p"}]}')" "d['result'].get('isError') is True"
+jhas "a name that is a path"   "$(call dispatch '{"jobs":[{"name":"../escape","prompt":"p"}]}')" "d['result'].get('isError') is True"
+jhas "two jobs with one name"  "$(call dispatch '{"jobs":[{"name":"a","prompt":"p"},{"name":"a","prompt":"q"}]}')" "d['result'].get('isError') is True"
+jhas "an empty prompt"         "$(call dispatch '{"jobs":[{"name":"a","prompt":"   "}]}')" "d['result'].get('isError') is True"
+jhas "a cwd that is not there" "$(call dispatch '{"jobs":[{"name":"a","prompt":"p","cwd":"/nope/nowhere"}]}')" "d['result'].get('isError') is True"
+jhas "review with two bases"   "$(call dispatch '{"jobs":[{"name":"a","prompt":"p","review":{"base":"main","commit":"abc"}}]}')" "d['result'].get('isError') is True"
+jhas "a writable review job"   "$(call dispatch '{"jobs":[{"name":"a","prompt":"p","writable":true,"review":{"uncommitted":true}}]}')" "d['result'].get('isError') is True"
+
+echo
+echo "sending agents, for real, to a codex that costs nothing"
+rm -rf "$HOMEDIR/runs"
+CHILD_ARGV="$WORK/child-argv.txt"; rm -f "$CHILD_ARGV"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"one\",\"prompt\":\"p\",\"cwd\":\"$WORK\"},{\"name\":\"two\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_ARGV="$CHILD_ARGV" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "both are launched"                    "$r" "d['result']['structuredContent']['launched']==2"
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20}")
+jhas "they finish"                          "$r" "d['result']['structuredContent']['done'] is True"
+jhas "both report done"                     "$r" "d['result']['structuredContent']['counts'].get('done')==2"
+jhas "the report comes back verbatim"       "$r" "d['result']['structuredContent']['agents'][0]['report']=='all clear'"
+jhas "with the thread id captured"          "$r" "d['result']['structuredContent']['agents'][0]['thread_id'].startswith('01a2b3c4')"
+jhas "and the token usage"                  "$r" "d['result']['structuredContent']['agents'][0]['tokens']['input_tokens']==11"
+r=$(cat "$HOMEDIR/runs/$RUN/one/stderr.log" 2>/dev/null)
+hasnt "stdin was /dev/null, so no marker"   "$r" "FAKE-CODEX-STDIN-NOT-DEVNULL"
+has   "the child really ran"                "$r" "a fake agent ran"
+# One job on its own, so one child writes the recorder and the comparison
+# means something. With two, both wrote the same file and the check was noise.
+rm -f "$CHILD_ARGV"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"solo\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_ARGV="$CHILD_ARGV" python3 "$SERVER" 2>/dev/null | tail -1)
+SOLO=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$SOLO\",\"wait_seconds\":20}")
+jhas "the solo agent finishes"               "$r" "d['result']['structuredContent']['done'] is True"
+r=$(python3 - "$HOMEDIR/runs/$SOLO/solo" "$CHILD_ARGV" <<'MK'
+import json, sys
+planned = json.load(open(sys.argv[1] + "/argv.json"))["argv"][1:]
+got = [l.rstrip("\n") for l in open(sys.argv[2])]
+print("identical" if planned == got else "DIFFERENT\n planned %r\n got     %r" % (planned, got))
+MK
+)
+has "the child got exactly the planned argv" "$r" "identical"
+
+echo
+echo "two dispatches in the same second must not collide"
+# The first version used the server's own pid as the run-id suffix, which is
+# constant for its lifetime: two dispatches inside one second produced the SAME
+# id, the second overwrote run.json, and the first run's agents kept spending
+# quota where nothing could see them. One server process, two dispatches, no
+# sleep - exactly the shape that broke.
+rm -rf "$HOMEDIR/runs"
+out=$(rpc "$INIT" \
+  "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"first\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"second\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}")
+r=$(printf '%s' "$out" | python3 -c "
+import json,sys
+ids=[json.loads(l)['result']['structuredContent']['run_id']
+     for l in sys.stdin if 'run_id' in l]
+print('distinct' if len(ids)==2 and ids[0]!=ids[1] else 'COLLIDED %r' % ids)")
+has "they get different run ids"            "$r" "distinct"
+r=$(ls "$HOMEDIR/runs" | wc -l | tr -d ' ')
+has "and two run directories exist"         "$r" "2"
+r=$(printf '%s' "$out" | python3 -c "
+import json,os,sys
+home=sys.argv[1]
+ids=[json.loads(l)['result']['structuredContent']['run_id'] for l in sys.stdin if 'run_id' in l]
+names=[json.load(open(os.path.join(home,'runs',i,'run.json')))['names'] for i in ids]
+print('kept' if names==[['first'],['second']] else 'LOST %r' % names)" "$HOMEDIR")
+has "neither run.json was overwritten"      "$r" "kept"
+
+echo
+echo "a job is claimed before it is spawned, so it cannot start twice"
+# No test covered this, and the fix for it is invisible without one: two
+# drains - a second collect, another session sharing FIELD_AGENT_HOME, a
+# restart mid-spawn - would each start the same queued job, putting two codex
+# children in one directory and spending the allowance twice.
+r=$(python3 - "$ROOT" "$WORK" "$FAKE" <<'MK'
+import json, os, sys, time
+root, work, fake = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(root, "mcp"))
+import importlib
+os.environ["FIELD_AGENT_HOME"] = os.path.join(work, "claimtest")
+srv = importlib.import_module("field-agent-server")
+run_d = os.path.join(srv.RUNS, "20200101-000002-abcdef")
+job_d = os.path.join(run_d, "twice")
+os.makedirs(job_d)
+json.dump({"run_id": "20200101-000002-abcdef", "names": ["twice"], "max_parallel": 2},
+          open(os.path.join(run_d, "run.json"), "w"))
+json.dump({"name": "twice", "mode": "exec", "cwd": work, "pid": None, "state": "queued"},
+          open(os.path.join(job_d, "meta.json"), "w"))
+json.dump({"argv": [fake, "exec", "--json", "-o", os.path.join(job_d, "final.txt"), "--", "p"]},
+          open(os.path.join(job_d, "argv.json"), "w"))
+run = srv.load_run("20200101-000002-abcdef")
+first = srv.start_job(run, "twice", fake)
+second = srv.start_job(run, "twice", fake)      # the racing drain
+time.sleep(2)
+events = open(os.path.join(job_d, "events.jsonl")).read().count("thread.started")
+print("one-spawn" if (first and second is None) else "DOUBLE %r %r" % (first, second),
+      "one-stream" if events == 1 else "TWO-STREAMS(%d)" % events)
+MK
+)
+has "the second attempt is refused"         "$r" "one-spawn"
+has "and only one child wrote the stream"   "$r" "one-stream"
+
+echo
+echo "the queue is honest about itself"
+rm -rf "$HOMEDIR/runs"
+r=$(call dispatch "{\"max_parallel\":1,\"jobs\":[{\"name\":\"a\",\"prompt\":\"p\",\"cwd\":\"$WORK\"},{\"name\":\"b\",\"prompt\":\"p\",\"cwd\":\"$WORK\"},{\"name\":\"c\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}")
+jhas "only one starts"                      "$r" "d['result']['structuredContent']['launched']==1"
+jhas "the rest are queued, not running"     "$r" "d['result']['structuredContent']['queued']==2"
+jhas "a queued agent has no pid"            "$r" "[a['pid'] for a in d['result']['structuredContent']['agents'] if a['state']=='queued']==[None,None]"
+has  "and the caller is told to collect"    "$r" "start when you call collect"
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":25}")
+jhas "collect drains the queue to the end"  "$r" "d['result']['structuredContent']['counts'].get('done')==3"
+jhas "and only then is it done"             "$r" "d['result']['structuredContent']['done'] is True"
+
+echo
+echo "a failing agent is reported as failed, not as silence"
+rm -rf "$HOMEDIR/runs"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"doomed\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_EXIT=3 python3 "$SERVER" 2>/dev/null | tail -1)
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20,\"full\":true}")
+jhas "a non-zero exit reads as failed"      "$r" "d['result']['structuredContent']['agents'][0]['state']=='failed'"
+jhas "and the exit code is kept"            "$r" "d['result']['structuredContent']['agents'][0]['exit_code']==3"
+has  "full:true shows the stderr"           "$r" "a fake agent ran"
+
+echo
+echo "collect is a pure function of the directory tree"
+HAND="$WORK/hand/runs/20200101-000000-deadbe"
+mkdir -p "$HAND/ghost"
+printf '{"run_id":"20200101-000000-deadbe","names":["ghost"],"max_parallel":1,"dry_run":true}' > "$HAND/run.json"
+printf '{"name":"ghost","mode":"exec","cwd":"%s","pid":999999,"state":"running","started_at":1}' "$WORK" > "$HAND/ghost/meta.json"
+r=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"collect","arguments":{}}}' \
+  | env FIELD_AGENT_HOME="$WORK/hand" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "a dead pid with no exit record fails" "$r" "d['result']['structuredContent']['agents'][0]['state']=='failed'"
+jhas "with an unknown exit code, not a lie" "$r" "d['result']['structuredContent']['agents'][0]['exit_code'] is None"
+r=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"collect","arguments":{"run_id":"nope"}}}' \
+  | env FIELD_AGENT_HOME="$WORK/hand" CODEX_HOME="$CODEXHOME" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "an unknown run is refused"            "$r" "d['result'].get('isError') is True"
+# A QUEUED job in a dry run is the state that would spawn if the gate broke.
+QHAND="$WORK/hand2/runs/20200101-000001-beefed"
+mkdir -p "$QHAND/sleeper"
+printf '{"run_id":"20200101-000001-beefed","names":["sleeper"],"max_parallel":2,"dry_run":true}' > "$QHAND/run.json"
+printf '{"name":"sleeper","mode":"exec","cwd":"%s","pid":null,"state":"queued"}' "$WORK" > "$QHAND/sleeper/meta.json"
+printf '{"argv":["%s","exec","--","p"]}' "$FAKE" > "$QHAND/sleeper/argv.json"
+r=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"collect","arguments":{"wait_seconds":3}}}' \
+  | env FIELD_AGENT_HOME="$WORK/hand2" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "collect never starts a dry run's job"  "$r" "d['result']['structuredContent']['agents'][0]['state']=='queued'"
+[ -e "$QHAND/sleeper/claim" ] && bad "and claims nothing" "a claim file appeared" || ok "and claims nothing"
+
+echo
+echo "reports keep their shape"
+rm -rf "$HOMEDIR/runs"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"shaped\",\"prompt\":\"p\",\"cwd\":\"$WORK\",\"schema\":{\"type\":\"object\"}}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_REPORT='{"verdict":"ok","found":2}' python3 "$SERVER" 2>/dev/null | tail -1)
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20}")
+jhas "a schema report comes back parsed"    "$r" "d['result']['structuredContent']['agents'][0]['report']=={'verdict':'ok','found':2}"
+rm -rf "$HOMEDIR/runs"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"broken\",\"prompt\":\"p\",\"cwd\":\"$WORK\",\"schema\":{\"type\":\"object\"}}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_REPORT='not json at all' python3 "$SERVER" 2>/dev/null | tail -1)
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20}")
+jhas "broken JSON falls back to raw text"   "$r" "d['result']['structuredContent']['agents'][0]['report']=='not json at all'"
+jhas "and says why, instead of throwing"    "$r" "'not valid JSON' in (d['result']['structuredContent']['agents'][0]['report_parse_error'] or '')"
+
+echo
+echo "follow_up resumes a real thread id"
+r=$(call follow_up "{\"name\":\"broken\",\"prompt\":\"and now?\",\"dry_run\":true}")
+jhas "it builds an exec resume"             "$r" "d['result']['structuredContent']['argv'][1:3]==['exec','resume']"
+jhas "carrying the captured thread id"      "$r" "'01a2b3c4-0000-7000-8000-000000000001' in d['result']['structuredContent']['argv']"
+jhas "and no sandbox, which resume rejects" "$r" "'-s' not in d['result']['structuredContent']['argv']"
+jhas "an unknown agent is refused"          "$(call follow_up '{"name":"nobody","prompt":"x"}')" "d['result'].get('isError') is True"
+r=$(call follow_up '{"name":"broken","prompt":"and now, really?"}')
+jhas "a live follow_up starts"              "$r" "d['result']['structuredContent']['name']=='broken+2'"
+r=$(call collect '{"wait_seconds":20}')
+jhas "and the extra turn finishes"          "$r" "any(a['name']=='broken+2' and a['state']=='done' for a in d['result']['structuredContent']['agents'])"
+jhas "the run now lists it"                 "$r" "'broken+2' in [a['name'] for a in d['result']['structuredContent']['agents']]"
+r=$(cat "$HOMEDIR/runs"/*/broken+2/stderr.log 2>/dev/null)
+hasnt "its stdin was /dev/null too"         "$r" "FAKE-CODEX-STDIN-NOT-DEVNULL"
+
+echo
+echo "check_setup"
+ARGVLOG="$WORK/check-setup-argv.txt"; rm -f "$ARGVLOG"
+BEFORE=$(ls "$HOMEDIR/runs" 2>/dev/null | wc -l | tr -d ' ')
+r=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"check_setup","arguments":{}}}' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_ARGV="$ARGVLOG" python3 "$SERVER" 2>/dev/null | tail -1)
+has "it only ever asks codex its version"   "$(cat "$ARGVLOG" 2>/dev/null | tr '\n' ' ')" "--version"
+AFTER=$(ls "$HOMEDIR/runs" 2>/dev/null | wc -l | tr -d ' ')
+[ "$BEFORE" = "$AFTER" ] && ok "and starts no run" || bad "and starts no run" "$BEFORE -> $AFTER"
+jhas "it finds the codex binary"            "$r" "d['result']['structuredContent']['codex'] is not None"
+jhas "and the chatgpt sign-in"              "$r" "d['result']['structuredContent']['auth_mode']=='chatgpt'"
+has  "and states the billing plainly"       "$r" "no API-key path"
+
+echo
+printf 'passed %d, failed %d\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
