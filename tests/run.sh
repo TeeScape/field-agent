@@ -652,7 +652,7 @@ has  "and warns the plan covers only some names"  "$r2" "is not supported when u
 rm -f "$CFGMODEL"
 
 echo "the claim is part of the state machine now"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import importlib.util, json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 import runner
@@ -730,7 +730,7 @@ jhas "not one whose child ran"                 "$r" "d['not_reclaimed_ran'] is F
 jhas "an agent that finishes mid-read is done" "$r" "d['finished_between_reads']=='done'"
 
 echo "the index, the ceiling and the fallbacks"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import importlib.util, json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
@@ -804,7 +804,7 @@ jhas "one with files in it cannot"             "$r" "d['kept_nonempty'] is False
 jhas "a dir it cannot make private is refused" "$r" "d['private_dir_raised'] is True"
 
 echo "follow_up is admitted like every other launch"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import importlib.util, json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
@@ -852,6 +852,7 @@ except Exception as exc:
     out["busy"] = str(exc)
 out["left_no_reservation"] = sorted(
     n for n in os.listdir(d) if n.startswith("worker+"))
+out["seen"] = [[a["name"], a["state"]] for a in fa.agents_of(fa.load_run(rid))]
 print(json.dumps(out))
 EOF
 )
@@ -860,7 +861,7 @@ jhas "nor can one when every slot is busy"     "$r" "'slots are busy' in d['busy
 jhas "and a refusal reserves no turn number"   "$r" "d['left_no_reservation']==[]"
 
 echo "nothing in the index can point outside the run"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import importlib.util, json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 import runner
@@ -930,7 +931,7 @@ jhas "a brief that mentions one is allowed"    "$r" "d['prompt_is_text'] is Fals
 jhas "even when the brief is exactly that word" "$r" "d['prompt_exact'] is False"
 
 echo "the files a child creates are the user's alone"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 import runner
@@ -1001,7 +1002,7 @@ jhas "an oversized frame is refused"           "$r" "d['error']['code']==-32600"
 has  "and says what the limit is"              "$r" "limit"
 
 echo "a report is cut in bytes, like its limit"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
 import json, os, sys
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 import runner
@@ -1043,7 +1044,7 @@ r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":
 jhas "the real argument still works"          "$r" "'error' not in d"
 
 echo "a finished agent does not stay a zombie"
-r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>&1
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>&1
 import errno, json, os, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
 import runner

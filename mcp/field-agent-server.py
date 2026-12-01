@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.3.4"
+SERVER_VERSION = "0.3.5"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -917,17 +917,20 @@ def tool_follow_up(args):
             "first, then follow up." % (name, previous["state"]))
 
     dry = bool(args.get("dry_run"))
-    binary = codex_bin() if dry else require_ready()
-    binary = binary or "codex"
     if not dry:
         # dispatch and collect both honour max_parallel; follow_up was the one
         # launch path that did not, so max_parallel: 1 could be holding three
         # agents in the queue while three resumed turns ran.
+        # Before the binary probe, not after: whether the run has a free slot
+        # is knowable without codex, and asking that first makes the refusal
+        # the same on a machine that has codex and one that does not.
         busy = sum(1 for a in agents_of(run) if a["state"] in ("running", "starting"))
         if busy >= run["max_parallel"]:
             raise RuntimeError(
                 "%d of this run's %d slots are busy. Collect what is running before resuming "
                 "another turn." % (busy, run["max_parallel"]))
+    binary = codex_bin() if dry else require_ready()
+    binary = binary or "codex"
     if dry:
         # A dry run spawns nothing, so it must not reserve a turn number: the
         # schema and argv files have to be real, but they go in a hidden
