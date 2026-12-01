@@ -352,7 +352,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-338 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+341 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

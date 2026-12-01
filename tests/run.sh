@@ -1671,6 +1671,59 @@ jhas "what is typed takes effect"        "$r" "d['typed_took_effect'] is True"
 jhas "it uses the alternate screen"      "$r" "d['alt_screen'] is True"
 jhas "and gives the terminal back"       "$r" "d['status']==0"
 
+# ^C is how you leave a screen. It used to print the screen's honest summary
+# and then main's "the agents are still running" on top of it - two sentences
+# that cannot both be true of one run.
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import fcntl, json, os, pty, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.executable, [sys.executable, os.path.join(os.environ["ROOT"], "bin", "field-agent"),
+                              "ui", "--seconds", "20"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 26, 100, 0, 0))
+chunks = []
+def pump(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if not ready:
+            continue
+        try:
+            raw = os.read(fd, 65536)
+        except OSError:
+            return
+        if not raw:
+            return
+        chunks.append(raw.decode("utf-8", "replace"))
+def tap(byte):
+    # One ^C is enough to end it, so the second write can land on a pty whose
+    # child has already gone: that is EIO, and it is the expected case here,
+    # not a failure of what is being tested.
+    try:
+        os.write(fd, byte)
+    except OSError:
+        pass
+
+pump(1.5)
+tap(b"\x03")                   # leave
+pump(0.7)
+tap(b"\x03")                   # and again, into whatever is left of it
+pump(4)
+try:
+    _, status = os.waitpid(pid, 0)
+except OSError:
+    status = -1
+text = "".join(chunks)
+print(json.dumps({"status": status,
+                  "said_interrupted": "stopped waiting" in text,
+                  "said_summary": "is all in" in text or "still out on run" in text}))
+EOF
+)
+jhas "ctrl-c leaves without an error"    "$r" "d['status']==0"
+jhas "and says once what became of the run" "$r" "d['said_summary'] is True"
+jhas "not that too, which contradicts it"   "$r" "d['said_interrupted'] is False"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

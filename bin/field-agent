@@ -366,9 +366,18 @@ def cmd_follow_up(fa, args):
 
 def cmd_ui(fa, args):
     """The live screen. Its own module, because it is the one part of this
-    that owns the terminal, and the rest has to stay pipe-safe."""
+    that owns the terminal, and the rest has to stay pipe-safe.
+
+    ^C is how you leave a screen, so it is not an interruption here and must
+    not reach main's handler: that one says "the agents are still running",
+    which the screen had just finished contradicting with "run ... is all in".
+    Two true sentences that cannot both be true of the same run.
+    """
     import ui
-    return ui.start(fa, args.run, seconds=args.seconds)
+    try:
+        return ui.start(fa, args.run, seconds=args.seconds)
+    except KeyboardInterrupt:
+        return 0
 
 
 def cmd_runs(fa, args):
