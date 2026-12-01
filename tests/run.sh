@@ -442,7 +442,8 @@ LS_DRY=$(ls -d "$HOMEDIR/runs"/*/broken+2 2>/dev/null | wc -l | tr -d ' ')
 DRYDIRS=$(ls -d "$HOMEDIR/runs"/*/.dry-broken-* 2>/dev/null | wc -l | tr -d ' ')
 [ "$DRYDIRS" -ge 1 ] && ok "writing its argv somewhere collect skips" \
   || bad "writing its argv somewhere collect skips" "no .dry-broken-* directory"
-for d in $(ls -d "$HOMEDIR/runs"/*/.dry-broken-* 2>/dev/null); do
+for d in "$HOMEDIR/runs"/*/.dry-broken-*; do
+  [ -d "$d" ] || continue
   [ -f "$d/argv.json" ] && ok "with the planned argv in it" || bad "with the planned argv in it" "$d"
   break
 done
