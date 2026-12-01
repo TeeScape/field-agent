@@ -509,6 +509,35 @@ jhas "so a drain will not start it"         "$r" "d['started']==[]"
 jhas "and a second claim is refused"        "$r" "d['second_claim'] is False"
 
 echo
+echo "three things a reviewer found in 0.2.1"
+# A relative FIELD_AGENT_HOME made every job path relative, and those paths go
+# to a child running in the job's own cwd: the report landed in a lookalike
+# tree inside the repository under review.
+r=$(cd "$WORK" && env FIELD_AGENT_HOME=relhome python3 -c "
+import importlib.util, os
+spec = importlib.util.spec_from_file_location('fa', os.environ['SERVER'])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+print(os.path.isabs(fa.HOME), os.path.isabs(fa.CODEX_HOME))")
+has  "a relative state root is made absolute" "$r" "True True"
+
+# The README promises a "model" in config.json applies to every agent.
+printf '{"model":"from-config"}' > "$HOMEDIR/config.json"
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"m\",\"prompt\":\"hi\",\"cwd\":\"$WORK\"}]}")
+jhas "a model in config reaches the argv"   "$r" "'from-config' in d['result']['structuredContent']['agents'][0]['argv']"
+r=$(call dispatch "{\"dry_run\":true,\"model\":\"from-call\",\"jobs\":[{\"name\":\"m\",\"prompt\":\"hi\",\"cwd\":\"$WORK\"}]}")
+jhas "and the call still wins over it"      "$r" "'from-call' in d['result']['structuredContent']['agents'][0]['argv']"
+rm -f "$HOMEDIR/config.json"
+
+# check_setup called a broken binary ready, and every dispatch then failed one
+# job at a time.
+printf '#!/bin/sh\nexit 3\n' > "$WORK/brokencodex"; chmod +x "$WORK/brokencodex"
+r=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"check_setup","arguments":{}}}' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" \
+        FIELD_AGENT_CODEX_BIN="$WORK/brokencodex" python3 "$SERVER" 2>/dev/null | tail -1)
+jhas "a binary that fails is not ready"     "$r" "d['result']['structuredContent']['ready'] is False"
+has  "and says it did not answer"           "$r" "did not answer --version"
+
+echo
 echo "check_setup"
 ARGVLOG="$WORK/check-setup-argv.txt"; rm -f "$ARGVLOG"
 BEFORE=$(ls "$HOMEDIR/runs" 2>/dev/null | wc -l | tr -d ' ')

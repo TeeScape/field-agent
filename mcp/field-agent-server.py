@@ -39,14 +39,21 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.1.1"
+SERVER_VERSION = "0.2.2"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
-HOME = os.environ.get("FIELD_AGENT_HOME") or os.path.expanduser("~/.field-agent")
+# Absolute from the start. A relative FIELD_AGENT_HOME made every job path
+# relative too, and those paths are handed to a child that runs in the job's
+# own cwd: codex wrote its report, its schema read and the wrapper's exit code
+# into a lookalike tree under the repository being reviewed, while the server
+# went on reading an empty one.
+HOME = os.path.abspath(os.path.expanduser(
+    os.environ.get("FIELD_AGENT_HOME") or "~/.field-agent"))
 RUNS = os.path.join(HOME, "runs")
 CONFIG_PATH = os.path.join(HOME, "config.json")
-CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+CODEX_HOME = os.path.abspath(os.path.expanduser(
+    os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
 def private_dir(path):
@@ -461,12 +468,22 @@ TOOLS = [
 def tool_check_setup(_args):
     binary = codex_bin()
     version = None
+    # "ready" used to mean a non-empty string and a word in auth.json, so a
+    # codex_bin pointing at a file that does not exist, or at something that
+    # exits nonzero, was reported as ready and every dispatch then failed one
+    # job at a time. Readiness now means the probe actually ran.
+    probe_ok = False
     if binary:
         try:
             out = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
                                  env=runner.plan_env(),
                                  capture_output=True, text=True, timeout=20)
-            version = (out.stdout or out.stderr or "").strip().splitlines()[0]
+            version = (out.stdout or out.stderr or "").strip().splitlines()[0] if \
+                (out.stdout or out.stderr or "").strip() else ""
+            if out.returncode != 0:
+                version = "exited %d: %s" % (out.returncode, version or "no output")
+            else:
+                probe_ok = True
         except Exception as exc:
             version = "could not run it: %s" % exc
     mode = auth_mode()
@@ -481,15 +498,19 @@ def tool_check_setup(_args):
             "user_config: true in %s to inherit it anyway." % (toml_path, CONFIG_PATH))
     if os.environ.get("OPENAI_API_KEY"):
         warnings.append(
-            "OPENAI_API_KEY is set in this environment. field-agent never reads or passes it; "
-            "it is mentioned only so nobody assumes it is doing anything here.")
+            "OPENAI_API_KEY is set in this environment. field-agent removes it from every "
+            "agent's environment, so codex cannot bill against it; it is mentioned only so "
+            "nobody assumes it is doing anything here.")
     runs = 0
     try:
         runs = len([n for n in os.listdir(RUNS) if os.path.isdir(os.path.join(RUNS, n))])
     except OSError:
         pass
 
-    ready = bool(binary) and mode == "chatgpt"
+    ready = bool(binary) and probe_ok and mode == "chatgpt"
+    if binary and not probe_ok:
+        warnings.append("%s did not answer --version, so no agent can be started through it."
+                        % binary)
     report = [
         "codex CLI    : %s" % (("%s  (%s)" % (version, binary)) if binary
                                else "NOT FOUND - brew install --cask codex, then codex login"),
@@ -546,7 +567,7 @@ def tool_dispatch(args):
             write_private(os.path.join(job_dir, "schema.json"),
                           json.dumps(runner.strict_schema(job["schema"])))
         argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
-                                       model=args.get("model"),
+                                       model=args.get("model") or cfg.get("model"),
                                        ignore_user_config=ignore_user_config)
         cwd = os.path.abspath(os.path.expanduser(job.get("cwd") or cfg.get("default_cwd") or os.getcwd()))
         write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
@@ -720,7 +741,8 @@ def tool_follow_up(args):
     if job["schema"]:
         write_private(os.path.join(job_dir, "schema.json"),
                       json.dumps(runner.strict_schema(job["schema"])))
-    argv, mode = runner.build_argv(job, job_dir, codex_bin=binary, model=args.get("model"),
+    argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
+                                   model=args.get("model") or config().get("model"),
                                    ignore_user_config=not config().get("user_config"),
                                    thread_id=previous["thread_id"])
     write_private(os.path.join(job_dir, "argv.json"), json.dumps({"argv": argv}, indent=1))
