@@ -46,12 +46,33 @@ REPORT_LIMIT = 64 * 1024     # of an agent's report, into a tool result
 
 
 def check_flags(argv):
-    """Refuse a flag nobody asked for. Called on the FLAGS, before the prompt
-    is appended, and again in spawn() on whatever was read back off disk."""
+    """Refuse a flag nobody asked for.
+
+    Called on the FLAGS, before the prompt is appended, and again in spawn()
+    on whatever was read back off disk - which is the case that matters, since
+    by then the argv has been through a file.
+
+    Two things it gets right now and did not before. Everything after a bare
+    `--` is a positional, so a review brief that discusses "--yolo" is a
+    string and not a flag; the earlier version scanned it and refused the job.
+    And an attached value is read as a value: `--sandbox=danger-full-access`
+    used to walk straight past a guard that only knew the standalone word.
+    """
+    positional = False
     for part in argv:
-        head = part.split("=", 1)[0]
-        if head in NEVER or part in NEVER_VALUES:
+        if positional:
+            continue
+        if part == "--":
+            positional = True
+            continue
+        if not isinstance(part, str):
+            raise Invalid("argv element %r is not a string" % (part,))
+        head, sep, attached = part.partition("=")
+        if head in NEVER:
+            raise Invalid("refusing to pass %s" % head)
+        if part in NEVER_VALUES or (sep and attached in NEVER_VALUES):
             raise Invalid("refusing to pass %s" % part)
+
 
 # `codex exec resume` and `codex exec review` take a SMALLER flag set than
 # `codex exec`. Passing -s to resume is a usage error, exit 2, before any
@@ -234,6 +255,10 @@ def reap():
     return reaped
 
 
+def _private_umask():
+    os.umask(0o077)
+
+
 def spawn(argv, job_dir, cwd):
     """Start one agent, detached enough to outlive this tool call.
 
@@ -251,15 +276,25 @@ def spawn(argv, job_dir, cwd):
     # Append, never truncate: if a second writer ever reaches this directory,
     # the first child's thread.started line must survive, because follow_up
     # needs it and a lost session cannot be recovered.
-    events = open(os.path.join(job_dir, "events.jsonl"), "ab")
-    errlog = open(os.path.join(job_dir, "stderr.log"), "ab")
+    # 0600 explicitly, and a 0077 umask on the child below: events.jsonl,
+    # stderr.log and the wrapper's `exit` were created with ordinary modes, so
+    # under the usual umask 022 they came out 0644 while the README promised
+    # 0600. The 0700 parent hid that, which is not the same as it being true.
+    events = os.fdopen(os.open(os.path.join(job_dir, "events.jsonl"),
+                               os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
+    errlog = os.fdopen(os.open(os.path.join(job_dir, "stderr.log"),
+                               os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
     exit_path = os.path.join(job_dir, "exit")
     wrapper = 'st=0; "$@" || st=$?; printf %s "$st" > "$0"'
     try:
         proc = subprocess.Popen(
             ["/bin/sh", "-c", wrapper, exit_path] + argv,
             cwd=cwd, stdin=subprocess.DEVNULL, stdout=events, stderr=errlog,
-            env=plan_env(), start_new_session=True)
+            env=plan_env(), start_new_session=True,
+            # Whatever codex and the wrapper create - the report, the exit
+            # file - belongs to the user alone. preexec_fn rather than the
+            # umask argument, which arrived in Python 3.9 and this supports 3.8.
+            preexec_fn=_private_umask)
     finally:
         events.close()
         errlog.close()
@@ -507,7 +542,10 @@ def read_agent(job_dir):
         pass
 
     return {
-        "name": meta.get("name") or os.path.basename(job_dir),
+        # The directory's own name, never meta.json's. drain builds a path
+        # from this, and meta.json is a file on disk: an agent that renamed
+        # itself in it sent the next launch somewhere else entirely.
+        "name": os.path.basename(job_dir.rstrip(os.sep)),
         "state": state,
         "mode": meta.get("mode"),
         "cwd": meta.get("cwd"),

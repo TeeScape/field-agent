@@ -776,6 +776,107 @@ jhas "a running agent cannot be resumed"       "$r" "'has finished' in d['runnin
 jhas "nor can one when every slot is busy"     "$r" "'slots are busy' in d['busy']"
 jhas "and a refusal reserves no turn number"   "$r" "d['left_no_reservation']==[]"
 
+echo "nothing in the index can point outside the run"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+spec = importlib.util.spec_from_file_location("fa", os.environ["SERVER"])
+fa = importlib.util.module_from_spec(spec); spec.loader.exec_module(fa)
+
+rid = "20260104-000000-dddddd"
+d = os.path.join(os.environ["FIELD_AGENT_HOME"], "runs", rid)
+real = os.path.join(d, "real")
+os.makedirs(real, exist_ok=True)
+json.dump({"name": "real", "state": "queued"}, open(os.path.join(real, "meta.json"), "w"))
+
+# Somewhere else entirely, with a report of its own.
+outside = os.path.join(os.environ["FIELD_AGENT_HOME"], "elsewhere")
+os.makedirs(outside, exist_ok=True)
+open(os.path.join(outside, "final.txt"), "w").write("someone else's report")
+json.dump({"name": "real", "state": "queued"}, open(os.path.join(outside, "meta.json"), "w"))
+link = os.path.join(d, "linked")
+if not os.path.lexists(link):
+    os.symlink(outside, link)
+
+run = {"dir": d, "names": ["real", "linked", "../elsewhere", ".hidden", 7],
+       "max_parallel": 3}
+names = [a["name"] for a in fa.agents_of(run)]
+out = {"names": names,
+       "linked": fa.job_dir_of(run, "linked"),
+       "escape": fa.job_dir_of(run, "../elsewhere")}
+
+# meta.json claiming another agent's name must not redirect a launch
+json.dump({"name": "somewhere-else", "state": "queued"},
+          open(os.path.join(real, "meta.json"), "w"))
+out["name_from_dir"] = runner.read_agent(real)["name"]
+print(json.dumps(out))
+EOF
+)
+jhas "a symlinked agent is not in the run"     "$r" "d['names']==['real']"
+jhas "and resolving it gives nothing"          "$r" "d['linked'] is None"
+jhas "nor does a path trying to climb out"     "$r" "d['escape'] is None"
+jhas "an agent's name is its directory's"      "$r" "d['name_from_dir']=='real'"
+
+echo "the saved launch spec is checked again, properly"
+r=$(cd "$WORK" && python3 - <<'EOF' 2>/dev/null
+import json, os, sys
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+out = {}
+def refused(argv):
+    try:
+        runner.check_flags(argv)
+        return False
+    except runner.Invalid:
+        return True
+out["standalone"] = refused(["-s", "danger-full-access"])
+# The attached spelling walked past a guard that only knew the bare word.
+out["attached"] = refused(["--sandbox=danger-full-access"])
+out["flag_attached"] = refused(["--config=whatever"])
+# A brief that discusses a flag is a positional, not a flag.
+out["prompt_is_text"] = refused(["exec", "--", "explain why --yolo is dangerous"])
+out["prompt_exact"] = refused(["exec", "--", "--yolo"])
+print(json.dumps(out))
+EOF
+)
+jhas "a standalone danger value is refused"    "$r" "d['standalone'] is True"
+jhas "and so is the attached spelling"         "$r" "d['attached'] is True"
+jhas "and an attached banned flag"             "$r" "d['flag_attached'] is True"
+jhas "a brief that mentions one is allowed"    "$r" "d['prompt_is_text'] is False"
+jhas "even when the brief is exactly that word" "$r" "d['prompt_exact'] is False"
+
+echo "the files a child creates are the user's alone"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$HOMEDIR" python3 - <<'EOF' 2>/dev/null
+import json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "mcp"))
+import runner
+os.umask(0o022)                      # the usual one, under which this was 0644
+job = os.path.join(os.environ["FIELD_AGENT_HOME"], "modes")
+os.makedirs(job, exist_ok=True)
+argv = [os.environ["FAKE"], "exec", "--skip-git-repo-check", "--json",
+        "-o", os.path.join(job, "final.txt"), "--ignore-user-config",
+        "-s", "read-only", "--", "say ok"]
+runner.spawn(argv, job, job)
+for _ in range(200):
+    if os.path.exists(os.path.join(job, "exit")):
+        break
+    time.sleep(0.05)
+runner.reap()
+out = {}
+for n in ("events.jsonl", "stderr.log", "exit", "final.txt"):
+    try:
+        out[n] = oct(os.stat(os.path.join(job, n)).st_mode & 0o777)
+    except OSError:
+        out[n] = None
+print(json.dumps(out))
+EOF
+)
+jhas "the event stream is 0600"                "$r" "d['events.jsonl']=='0o600'"
+jhas "stderr too"                              "$r" "d['stderr.log']=='0o600'"
+jhas "the exit file the wrapper writes"        "$r" "d['exit']=='0o600'"
+jhas "and the report codex writes"             "$r" "d['final.txt']=='0o600'"
+
 echo "a misspelled argument is refused, not ignored"
 r=$(rpc "$INIT" '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"collect","arguments":{"wait_s":30}}}' | tail -1)
 jhas "a near-miss argument name is an error"  "$r" "d['error']['code']==-32602"

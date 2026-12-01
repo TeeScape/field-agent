@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -371,7 +371,9 @@ def clear_abandoned_claim(job_dir):
 def start_job(run, name, binary):
     """Spawn one job that is currently queued. Returns its pid, or None when
     another drain already claimed it."""
-    job_dir = os.path.join(run["dir"], name)
+    job_dir = job_dir_of(run, name)
+    if job_dir is None:
+        raise ValueError("%r is not a directory inside run %s" % (name, os.path.basename(run["dir"])))
     if not claim(job_dir):
         if not (clear_abandoned_claim(job_dir) and claim(job_dir)):
             return None
@@ -413,15 +415,36 @@ def load_run(run_id):
     return info
 
 
+def job_dir_of(run, name):
+    """The directory of one agent of this run, or None if it is not one.
+
+    A name comes out of run.json, which is a file on disk: the containment
+    checks are not about what dispatch writes but about what could be there
+    instead. A symlink passed the component check and read somebody else's
+    directory as this agent's report.
+    """
+    if not isinstance(name, str) or "/" in name or os.sep in name:
+        return None
+    if name in (".", "..") or name.startswith("."):
+        return None
+    d = os.path.join(run["dir"], name)
+    try:
+        if os.path.islink(d) or not os.path.isdir(d):
+            return None
+        if os.path.realpath(d) != os.path.join(os.path.realpath(run["dir"]), name):
+            return None
+    except OSError:
+        return None
+    return d
+
+
 def agents_of(run):
     out = []
     for n in run["names"]:
-        # A name is a directory component. These were written by dispatch, but
-        # the file they live in is on disk and a tool result should not depend
-        # on nobody having edited it.
-        if not isinstance(n, str) or "/" in n or n in (".", "..") or n.startswith("."):
+        d = job_dir_of(run, n)
+        if d is None:
             continue
-        out.append(runner.read_agent(os.path.join(run["dir"], n)))
+        out.append(runner.read_agent(d))
     return out
 
 
@@ -874,7 +897,12 @@ def tool_follow_up(args):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("give a prompt")
 
-    previous = runner.read_agent(os.path.join(run["dir"], name))
+    source_dir = job_dir_of(run, name)
+    if source_dir is None:
+        raise ValueError(
+            "%r is in run %s's index but is not a directory inside it. field-agent will not "
+            "follow it." % (name, run_id))
+    previous = runner.read_agent(source_dir)
     if not previous["thread_id"]:
         raise RuntimeError(
             "%s has no thread id yet, so there is no session to resume. It is %s."

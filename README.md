@@ -132,6 +132,21 @@ looks exactly like a tool ignoring its own argument. A near-miss key now comes b
 `-32602` naming the key and listing the ones that exist, before anything runs.
 
 **Everything it writes is `0700`/`0600`.** Prompts, argv and reports are the user's business.
+That was half true until 0.3.1: `events.jsonl`, `stderr.log`, the wrapper's `exit` file and
+codex's own report were created with ordinary modes, so under the usual `umask 022` they came
+out `0644`. The `0700` parent hid it, which is not the same as it not being so. The server
+opens its own two at `0600` and the child runs under `umask 077`.
+
+**A name in `run.json` is checked as a path, not just as a word.** The index is a file on disk,
+and the point of the checks is not what dispatch writes but what could be there instead. A
+symlinked agent directory passed the component filter and read somebody else's directory as
+this agent's report; an agent's name now comes from its directory entry rather than from its
+own `meta.json`, which `drain` was turning back into a path.
+
+**The saved argv is re-checked properly.** Everything after a bare `--` is a positional, so a
+brief that discusses `--yolo` is a string — the first version refused those jobs outright. And
+an attached value is read as a value: `--sandbox=danger-full-access` used to walk past a guard
+that only knew the standalone word.
 
 **The exit code is recorded by a one-line `sh` wrapper**, because an agent outlives the tool
 call that started it and nobody is left to `wait()` for it. The wrapper passes argv through
@@ -192,7 +207,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-147 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+160 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.
