@@ -259,6 +259,29 @@ def stop(pid):
         return False
 
 
+def strict_schema(node):
+    """Make a JSON Schema the shape codex's --output-schema will accept.
+
+    Measured: the API rejects any object without additionalProperties set to
+    false, at EVERY level including nested ones, and wants `required` to list
+    every property. A schema that misses this fails the turn after the agent
+    has already been dispatched - the error arrives from the API, so the
+    allowance is spent on nothing. Normalising is not a liberty: there is no
+    other valid form, so the alternative is only a worse way to find out.
+    """
+    if isinstance(node, list):
+        return [strict_schema(n) for n in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: strict_schema(v) for k, v in node.items()}
+    if out.get("type") == "object" or "properties" in out:
+        props = out.get("properties")
+        if isinstance(props, dict):
+            out["additionalProperties"] = False
+            out["required"] = list(props.keys())
+    return out
+
+
 def _reject_constant(name):
     raise ValueError("non-finite number %r in the event stream" % name)
 
@@ -269,7 +292,7 @@ def read_events(path):
     A partially written last line is expected while an agent is mid-turn and
     is skipped rather than raised on.
     """
-    out = {"thread_id": None, "tokens": None, "turns": 0}
+    out = {"thread_id": None, "tokens": None, "turns": 0, "error": None}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -286,6 +309,21 @@ def read_events(path):
                 kind = ev.get("type")
                 if kind == "thread.started" and not out["thread_id"]:
                     out["thread_id"] = ev.get("thread_id")
+                elif kind in ("error", "turn.failed"):
+                    # The reason a turn died is in the stream and nowhere else.
+                    # Reporting only "the output is not valid JSON" - which was
+                    # true, the file being empty - sent the reader looking in
+                    # the wrong place entirely.
+                    msg = ev.get("message")
+                    if not msg and isinstance(ev.get("error"), dict):
+                        msg = ev["error"].get("message")
+                    if msg:
+                        try:
+                            inner = json.loads(msg)
+                            msg = (inner.get("error") or {}).get("message") or msg
+                        except Exception:
+                            pass
+                        out["error"] = str(msg)[:600]
                 elif kind == "turn.completed":
                     out["turns"] += 1
                     if isinstance(ev.get("usage"), dict):
@@ -378,6 +416,7 @@ def read_agent(job_dir):
         "pid": pid,
         "exit_code": exit_code,
         "thread_id": ev["thread_id"],
+        "error": ev["error"],
         "turns": ev["turns"],
         "tokens": ev["tokens"],
         "report": parsed,

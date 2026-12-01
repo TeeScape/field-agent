@@ -6,7 +6,7 @@
     {
       "name": "field-agent",
       "source": "./",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Send several Codex agents out on jobs at once and collect their reports. No API key: it runs on your ChatGPT subscription.",
       "author": { "name": "Teerapol Kittikanjanaruk", "url": "https://github.com/TeeScape" },
       "license": "MIT",

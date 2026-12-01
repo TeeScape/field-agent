@@ -32,7 +32,12 @@ if [ "$want_json" = "1" ]; then
   echo '{"type":"thread.started","thread_id":"'"${FAKE_CODEX_THREAD:-01a2b3c4-0000-7000-8000-000000000001}"'"}'
   echo '{"type":"turn.started"}'
   echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"fake"}}'
-  echo '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":0,"output_tokens":2}}'
+  if [ -n "${FAKE_CODEX_FAIL_REASON:-}" ]; then
+    echo '{"type":"error","message":"'"$FAKE_CODEX_FAIL_REASON"'"}'
+    echo '{"type":"turn.failed","error":{"message":"'"$FAKE_CODEX_FAIL_REASON"'"}}'
+  else
+    echo '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":0,"output_tokens":2}}'
+  fi
 fi
 echo "a fake agent ran" >&2
 [ -n "$out" ] && printf '%s' "${FAKE_CODEX_REPORT:-all clear}" > "$out"

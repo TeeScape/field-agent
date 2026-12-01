@@ -37,7 +37,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.1.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -295,7 +295,7 @@ TOOLS = [
                                 },
                                 "additionalProperties": False,
                             },
-                            "schema": {"type": "object", "description": "A JSON Schema the agent's final answer must fit, so the report comes back structured instead of as prose."},
+                            "schema": {"type": "object", "description": "A JSON Schema the agent's final answer must fit, so the report comes back structured instead of as prose. Every object in it is given additionalProperties:false and a complete required list before it is sent, because the API rejects a schema without them - after the agent is already running, which wastes the allowance."},
                             "model": {"type": "string", "description": "Per-job model override."},
                         },
                         "required": ["name", "prompt"],
@@ -443,7 +443,8 @@ def tool_dispatch(args):
     for job in jobs:
         job_dir = private_dir(os.path.join(d, job["name"]))
         if job.get("schema"):
-            write_private(os.path.join(job_dir, "schema.json"), json.dumps(job["schema"]))
+            write_private(os.path.join(job_dir, "schema.json"),
+                          json.dumps(runner.strict_schema(job["schema"])))
         argv, mode = runner.build_argv(job, job_dir, codex_bin=binary,
                                        model=args.get("model"),
                                        ignore_user_config=ignore_user_config)
@@ -543,6 +544,8 @@ def tool_collect(args):
         if a["state"] == "failed":
             head += " exit %s" % (a["exit_code"] if a["exit_code"] is not None
                                   else "unknown - it died without recording one")
+            if a.get("error"):
+                head += "\n      %s" % a["error"]
         if a["tokens"]:
             head += "  %s tokens in / %s out" % (a["tokens"].get("input_tokens", "?"),
                                                  a["tokens"].get("output_tokens", "?"))
@@ -603,7 +606,8 @@ def tool_follow_up(args):
     job = {"name": name, "prompt": prompt, "schema": args.get("schema"),
            "model": args.get("model")}
     if job["schema"]:
-        write_private(os.path.join(job_dir, "schema.json"), json.dumps(job["schema"]))
+        write_private(os.path.join(job_dir, "schema.json"),
+                      json.dumps(runner.strict_schema(job["schema"])))
     argv, mode = runner.build_argv(job, job_dir, codex_bin=binary, model=args.get("model"),
                                    ignore_user_config=not config().get("user_config"),
                                    thread_id=previous["thread_id"])

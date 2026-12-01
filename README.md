@@ -95,6 +95,16 @@ constant for the server's lifetime, so two dispatches inside one second produced
 second overwrote the first's `run.json` and its agents became invisible while still spending
 quota. Both of these are now things the test suite goes red about.
 
+**A `schema` is made strict before it is sent.** The API rejects any object that does not set
+`additionalProperties: false`, at every level including nested ones — and it rejects it *after*
+the agent is running, so the allowance is already gone. Three real agents died that way on the
+first live run; now every object in a schema gets `additionalProperties: false` and a complete
+`required` list on the way out.
+
+**A failed turn says why.** The reason sits in the agent's own event stream as an `error` or
+`turn.failed` record. Those same three agents reported only "the output is not valid JSON" —
+true, the file was empty — while `Invalid schema for response_format` lay unread one file away.
+
 **Everything it writes is `0700`/`0600`.** Prompts, argv and reports are the user's business.
 
 **The exit code is recorded by a one-line `sh` wrapper**, because an agent outlives the tool
@@ -120,7 +130,7 @@ Optional `~/.field-agent/config.json`:
 ./tests/run.sh
 ```
 
-88 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+92 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.

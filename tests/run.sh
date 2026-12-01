@@ -93,8 +93,22 @@ r=$(printf '%s' "$r" | python3 -c "
 import json,sys
 p=json.load(sys.stdin)['result']['structuredContent']['agents'][0]['argv']
 i=p.index('--output-schema')
-print('wrote' if json.load(open(p[i+1]))=={'type':'object'} else 'missing')")
+print('wrote' if json.load(open(p[i+1]))['type']=='object' else 'missing')")
 has "and the schema file really exists"     "$r" "wrote"
+# The API rejects a schema whose objects do not say additionalProperties:false,
+# at every level - and it rejects it AFTER the agent is running, so the
+# allowance is already gone. Found by sending three real agents and having all
+# three die this way.
+r=$(call dispatch "{\"dry_run\":true,\"jobs\":[{\"name\":\"nested\",\"prompt\":\"p\",\"cwd\":\"$WORK\",\"schema\":{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}}}}]}")
+r=$(printf '%s' "$r" | python3 -c "
+import json,sys
+p=json.load(sys.stdin)['result']['structuredContent']['agents'][0]['argv']
+sch=json.load(open(p[p.index('--output-schema')+1]))
+inner=sch['properties']['items']['items']
+print('outer-strict' if sch.get('additionalProperties') is False and sch.get('required')==['items'] else 'OUTER-LOOSE',
+      'inner-strict' if inner.get('additionalProperties') is False and inner.get('required')==['a'] else 'INNER-LOOSE')")
+has "a loose schema is made strict"         "$r" "outer-strict"
+has "including the nested objects"          "$r" "inner-strict"
 # A caller controls `model` and `add_dir`, so that is where a banned flag can
 # actually arrive. The old version grepped a response that never contained one
 # and passed happily with the whole guard deleted.
@@ -273,6 +287,17 @@ r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20,\"full\":true}")
 jhas "a non-zero exit reads as failed"      "$r" "d['result']['structuredContent']['agents'][0]['state']=='failed'"
 jhas "and the exit code is kept"            "$r" "d['result']['structuredContent']['agents'][0]['exit_code']==3"
 has  "full:true shows the stderr"           "$r" "a fake agent ran"
+# A turn that died tells you so in its event stream. Three real agents once
+# reported only "the output is not valid JSON" while the actual reason -
+# an invalid schema - sat unread in events.jsonl.
+rm -rf "$HOMEDIR/runs"
+r=$(printf '%s\n%s\n' "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch\",\"arguments\":{\"jobs\":[{\"name\":\"sunk\",\"prompt\":\"p\",\"cwd\":\"$WORK\"}]}}}" \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        FAKE_CODEX_EXIT=1 FAKE_CODEX_FAIL_REASON="Invalid schema for response_format" python3 "$SERVER" 2>/dev/null | tail -1)
+RUN=$(printf '%s' "$r" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['structuredContent']['run_id'])")
+r=$(call collect "{\"run_id\":\"$RUN\",\"wait_seconds\":20}")
+jhas "a failed turn reports its own reason"  "$r" "'Invalid schema' in (d['result']['structuredContent']['agents'][0]['error'] or '')"
+has  "and collect prints it"                 "$r" "Invalid schema for response_format"
 
 echo
 echo "collect is a pure function of the directory tree"
