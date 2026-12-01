@@ -820,7 +820,7 @@ open(os.path.join(a, "events.jsonl"), "w").write(
     '{"type":"thread.started","thread_id":"01thread"}\n')
 # Still running: a thread id exists from its first line, which is what used to
 # be enough to resume it.
-json.dump({"name": "worker", "state": "running", "pid": os.getpid(),
+json.dump({"name": "worker", "state": "starting",
            "started_at": time.time(), "cwd": "/tmp"},
           open(os.path.join(a, "meta.json"), "w"))
 out = {}
@@ -831,14 +831,17 @@ except Exception as exc:
     out["running"] = str(exc)
 
 # Finished, but the single slot is taken by another agent of the run.
-json.dump({"name": "worker", "state": "running", "pid": os.getpid(),
+json.dump({"name": "worker", "state": "starting",
            "started_at": time.time(), "cwd": "/tmp"},
           open(os.path.join(a, "meta.json"), "w"))
 open(os.path.join(a, "exit"), "w").write("0")
 b = os.path.join(d, "busy")
 os.makedirs(b, exist_ok=True)
-json.dump({"name": "busy", "state": "running", "pid": os.getpid(),
-           "started_at": time.time()}, open(os.path.join(b, "meta.json"), "w"))
+# "starting" with a live event stream, not a borrowed pid: this test's own pid
+# began before the started_at it was given, and the recycled-pid check is
+# right to call that a stranger - which it did on CI and not here.
+json.dump({"name": "busy", "state": "starting", "started_at": time.time()},
+          open(os.path.join(b, "meta.json"), "w"))
 open(os.path.join(b, "events.jsonl"), "w").write('{"type":"turn.started"}\n')
 open(os.path.join(d, "run.json"), "w").write(
     json.dumps({"names": ["worker", "busy"], "max_parallel": 1}))
