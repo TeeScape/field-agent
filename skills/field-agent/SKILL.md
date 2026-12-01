@@ -26,7 +26,7 @@ task with the paths spelled out and the shape of the answer stated.
 | `collect` | read their reports, and start anything still queued |
 | `follow_up` | one more turn to an agent that already ran, keeping its context |
 
-## Three things that will bite you
+## Four things that will bite you
 
 - **Queued agents do not run by themselves.** Beyond `max_parallel` they wait, and they start
   only inside a `collect` call. There is no daemon. Dispatch six, never collect, and three of
@@ -34,6 +34,10 @@ task with the paths spelled out and the shape of the answer stated.
 - **`review` and `follow_up` take no sandbox.** `codex exec review` and `codex exec resume`
   reject `--sandbox` outright, so those agents are less constrained than an ordinary one. Say so
   if the user is asking an agent to look at something sensitive.
+- **A model name the ChatGPT plan does not cover fails the agent after it starts**, with
+  `is not supported when using Codex with a ChatGPT account` - the allowance is already gone.
+  Leave `model` unset and codex picks its own default, which works. If you do name one, see the
+  measured list in the README and prove it with one cheap agent before a fan-out leans on it.
 - **Two writable agents in one directory will fight.** field-agent cannot detect it. Give them
   separate directories, or `worktree: true`.
 

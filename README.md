@@ -124,13 +124,42 @@ Optional `~/.field-agent/config.json`:
 {"max_parallel": 3, "default_cwd": "~/work", "model": null, "user_config": false}
 ```
 
+## Choosing a model
+
+Three places, the most specific winning:
+
+| Where | Scope |
+|---|---|
+| `jobs[].model` | that one agent |
+| `model` on `dispatch` / `follow_up` | every job in the call that names no model of its own |
+| `"model"` in `~/.field-agent/config.json` | the standing default |
+
+Name nothing and codex picks its own default. Whatever you name is passed straight through as
+`codex exec -m <name>`; field-agent neither validates it nor keeps a list of valid ones, because
+the plan's list changes and a stale allow-list would refuse a model that works.
+
+**A ChatGPT plan covers only some models.** A name the plan does not cover fails the agent
+*after* it has started — `turn.failed`, with
+`The '<name>' model is not supported when using Codex with a ChatGPT account` — so the allowance
+is spent for nothing. Verified by hand on 2026-12-01 against codex-cli 0.172.0 on a ChatGPT
+plan:
+
+- answered: `gpt-6-luna` (the CLI's default here), `gpt-6-astra`, `gpt-6.1-terra`, `gpt-6.2-astra`
+- refused: `gpt-6-pro`, and the whole `gpt-5.x-codex` family (`gpt-5-codex`, `gpt-5.1-codex`,
+  `gpt-5.1-codex-max`, `gpt-5.1-codex-mini`) — these were valid names on an earlier CLI and are
+  the ones most documentation still shows
+
+That list is a measurement with a date on it, not a contract. `check_setup` reports the standing
+default and says the same thing about it; before a fan-out leans on a name you have not used,
+spend one cheap agent on it.
+
 ## Tests
 
 ```bash
 ./tests/run.sh
 ```
 
-92 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+114 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 CI runs them on Linux and macOS, and on Python 3.8 — the oldest supported — on an older image,
 because `ubuntu-latest` no longer ships it.

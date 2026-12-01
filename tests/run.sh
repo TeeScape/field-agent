@@ -551,6 +551,19 @@ jhas "it finds the codex binary"            "$r" "d['result']['structuredContent
 jhas "and the chatgpt sign-in"              "$r" "d['result']['structuredContent']['auth_mode']=='chatgpt'"
 has  "and states the billing plainly"       "$r" "no API-key path"
 
+# README promises three places to choose a model; check_setup has to say which
+# default is actually standing, and warn that the plan covers only some names.
+has  "it says the model default is codex's own" "$r" "codex's own default"
+hasnt "and warns about plan coverage only when a model is named" "$r" "is not supported when using Codex"
+CFGMODEL="$HOMEDIR/config.json"
+printf '{"model":"gpt-6.2-astra"}' > "$CFGMODEL"
+r2=$(printf '%s\n%s\n' "$INIT" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"check_setup","arguments":{}}}' \
+  | env FIELD_AGENT_HOME="$HOMEDIR" CODEX_HOME="$CODEXHOME" FIELD_AGENT_CODEX_BIN="$FAKE" \
+        python3 "$SERVER" 2>/dev/null | tail -1)
+has  "with a model in config it names that model" "$r2" "gpt-6.2-astra"
+has  "and warns the plan covers only some names"  "$r2" "is not supported when using Codex"
+rm -f "$CFGMODEL"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

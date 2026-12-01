@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.2.2"
+SERVER_VERSION = "0.2.3"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -496,6 +496,13 @@ def tool_check_setup(_args):
             "%s exists. field-agent passes --ignore-user-config, so agents do NOT inherit it - "
             "including any openai_base_url that would send them to a different provider. Set "
             "user_config: true in %s to inherit it anyway." % (toml_path, CONFIG_PATH))
+    if cfg.get("model"):
+        warnings.append(
+            "The model name goes through to `codex exec -m` untouched, and a ChatGPT plan "
+            "accepts only some of them: a name the plan does not cover fails the agent with "
+            "\"is not supported when using Codex with a ChatGPT account\" after it has started. "
+            "field-agent keeps no allow-list, because the plan's own list changes without it. "
+            "Check a new name with one cheap agent before a fan-out leans on it.")
     if os.environ.get("OPENAI_API_KEY"):
         warnings.append(
             "OPENAI_API_KEY is set in this environment. field-agent removes it from every "
@@ -520,6 +527,11 @@ def tool_check_setup(_args):
         "Config       : %s%s" % (CONFIG_PATH, "" if os.path.isfile(CONFIG_PATH) else " (absent; defaults apply)"),
         "Parallel     : %d at once, %d jobs per dispatch at most"
         % (int(cfg.get("max_parallel") or runner.DEFAULT_PARALLEL), runner.MAX_JOBS),
+        "Model        : %s" % (
+            ("%s  (from %s; a job or dispatch can override it)"
+             % (cfg.get("model"), CONFIG_PATH)) if cfg.get("model")
+            else "codex's own default (no \"model\" in config; set one per job, "
+                 "per dispatch, or in the config)"),
         "Server       : %s %s on python %s" % (SERVER_NAME, SERVER_VERSION, sys.version.split()[0]),
         "",
         "Ready to send agents: %s" % ("yes" if ready else "no - fix the lines above"),
