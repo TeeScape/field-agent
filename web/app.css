@@ -216,6 +216,35 @@ pre.report {
   overflow: auto;
 }
 
+/* ---------------------------------------------------------------- charts
+ *
+ * One hue for magnitude, because that is the job: how much, per agent. No
+ * second series to tell apart means no legend and nothing to mistake. The
+ * red is the reserved status colour and arrives with the state badge and the
+ * name beside it, never as colour alone. The grey is de-emphasis - the wait
+ * for a slot - and carries a direct label rather than meaning.
+ *
+ * #007aff and #c32f2f were run through the palette validator together:
+ * deutan dE 31.3, normal dE 36.8, both >= 3:1 on white. Not eyeballed.
+ */
+
+.chart { width: 100%; }
+.chart svg { display: block; overflow: visible; }
+.c-bar { fill: var(--blue); }
+.c-bar.bad { fill: var(--bad); }
+.c-track { fill: #eef0f3; }
+.c-wait { fill: #dfe3e8; }
+.c-axis { stroke: var(--line-strong); stroke-width: 1; }
+.c-name, .c-value, .c-none, .c-tick {
+  font-family: var(--mono);
+  font-size: 11px;
+  dominant-baseline: middle;
+}
+.c-name { fill: var(--ink); }
+.c-value { fill: var(--muted); }
+.c-none { fill: var(--faint); }
+.c-tick { fill: var(--faint); dominant-baseline: auto; }
+
 /* ---------------------------------------------------------------- log */
 
 .log { font-family: var(--mono); font-size: 12px; margin: 0; padding: 0; list-style: none; }

@@ -1145,6 +1145,13 @@ out=$(cli collect "$RID" --wait 30 2>&1); rc=$?
 has "and drains the queue it was told about" "$out" "2 done"
 r=$(cli collect "$RID" --json 2>/dev/null)
 jhas "--json is machine-readable"      "$r" "d['run_id']=='$RID'"
+# The timeline is drawn from these three, and a duration alone cannot say
+# whether two agents ran at the same time.
+jhas "every agent reports when it was queued" "$r" "all(a['queued_at'] for a in d['agents'])"
+jhas "and when it started"                    "$r" "all(a['started_at'] for a in d['agents'])"
+jhas "and when it ended"                      "$r" "all(a['ended_at'] for a in d['agents'])"
+jhas "in that order, and not in the future"   "$r" "all(a['queued_at']<=a['started_at']<=a['ended_at']<=__import__('time').time()+2 for a in d['agents'])"
+jhas "and the duration agrees with them"      "$r" "all(abs((a['ended_at']-a['started_at'])-a['duration_s'])<0.2 for a in d['agents'])"
 jhas "with every agent in it"          "$r" "len(d['agents'])==2"
 jhas "and done true"                   "$r" "d['done'] is True"
 
@@ -1870,6 +1877,90 @@ jhas "a report that is not there is refused" "$r" "d['report_unknown']==400"
 jhas "so is stopping an agent that is not"   "$r" "d['stop_unknown']==400"
 jhas "a body that is not JSON is refused"    "$r" "d['bad_body']==400"
 jhas "and a send with no jobs in it"         "$r" "d['no_jobs']==400"
+
+# The charts. Their geometry is arithmetic over what read_agent reports, kept
+# in two functions that take data and return numbers, so it can be checked
+# without a browser - with node, which every runner this project uses already
+# has. The drawing on top of them is checked by looking at it.
+echo "the charts, as arithmetic"
+if command -v node >/dev/null 2>&1; then
+  r=$(node -e '
+var app = require(process.env.ROOT + "/web/app.js");
+var now = 1000;
+// One run: two agents started together, a third that waited for a slot, a
+// fourth still running, a fifth that never started at all.
+var agents = [
+  {name: "alpha", state: "done",    queued_at: 100, started_at: 100, ended_at: 110,
+   tokens: {input_tokens: 40000, output_tokens: 90}},
+  {name: "bravo", state: "done",    queued_at: 100, started_at: 100, ended_at: 120,
+   tokens: {input_tokens: 10000, output_tokens: 5}},
+  {name: "charlie", state: "failed", queued_at: 100, started_at: 120, ended_at: 130,
+   tokens: {input_tokens: 20000, output_tokens: 1}},
+  {name: "delta", state: "running", queued_at: 100, started_at: 130, ended_at: null,
+   tokens: null},
+  {name: "echo",  state: "queued",  queued_at: 100, started_at: null, ended_at: null,
+   tokens: null}
+];
+var bars = app.tokenBars(agents);
+var line = app.timeline(agents, now);
+function lane(n) { return line.lanes.filter(function (l) { return l.name === n; })[0]; }
+var a = lane("alpha"), b = lane("bravo"), c = lane("charlie"), d = lane("delta"), e = lane("echo");
+console.log(JSON.stringify({
+  order: bars.rows.map(function (r) { return r.name; }),
+  max: bars.max,
+  top_pct: Math.round(bars.rows[0].pct),
+  second_pct: Math.round(bars.rows[1].pct),
+  unreported: bars.rows.filter(function (r) { return !r.reported; })
+                       .map(function (r) { return r.name; }),
+  unreported_pct: bars.rows.filter(function (r) { return !r.reported; })
+                           .map(function (r) { return r.pct; }),
+  span: line.span,
+  t0: line.t0,
+  alpha_left: a.left, alpha_width: a.width, alpha_wait: a.waitWidth, alpha_seconds: a.seconds,
+  bravo_left: b.left,
+  overlap: a.left < (b.left + b.width) && b.left < (a.left + a.width),
+  charlie_wait: Math.round(c.waitWidth),
+  charlie_after_alpha: c.left >= a.left + a.width,
+  delta_live: d.live, delta_ends_now: Math.round(d.left + d.width),
+  echo_width: e.width, echo_live: e.live,
+  tokens_small: app.shortTokens({input_tokens: 999, output_tokens: 1}),
+  tokens_k: app.shortTokens({input_tokens: 45759, output_tokens: 95}),
+  tokens_m: app.shortTokens({input_tokens: 2500000, output_tokens: 0}),
+  tokens_none: app.shortTokens(null),
+  doing_cmd: app.doingOf({state: "running",
+    activity: {kind: "command_execution...", text: "cat x.py"}}),
+  doing_failed: app.doingOf({state: "failed", error: "model not supported"}),
+  doing_queued: app.doingOf({state: "queued"}),
+  empty: app.timeline([], now).lanes.length
+}));')
+  jhas "the tokens are ranked, biggest first"  "$r" "d['order'][:3]==['alpha','charlie','bravo']"
+  jhas "the longest bar is the full width"     "$r" "d['top_pct']==100"
+  jhas "and the rest are to scale"             "$r" "d['second_pct']==50"
+  jhas "an agent with no usage is not a zero"  "$r" "sorted(d['unreported'])==['delta','echo']"
+  jhas "and one with usage is not in that list" "$r" "'alpha' not in d['unreported']"
+  jhas "the timeline starts when the run did"  "$r" "d['t0']==100"
+  jhas "and spans to the last thing that ended" "$r" "d['span']==900"
+  jhas "an agent that waited for no slot shows no wait" "$r" "d['alpha_wait']==0"
+  jhas "two agents that started together line up"       "$r" "d['alpha_left']==d['bravo_left']==0"
+  jhas "and their bars overlap, which is the point"     "$r" "d['overlap'] is True"
+  jhas "one that waited gets a wait segment"   "$r" "d['charlie_wait']==2"
+  jhas "and starts after the one it waited for" "$r" "d['charlie_after_alpha'] is True"
+  jhas "a running agent runs to now"           "$r" "d['delta_live'] is True and d['delta_ends_now']==100"
+  jhas "one that never started has no bar"     "$r" "d['echo_width']==0 and d['echo_live'] is False"
+  jhas "a finished bar carries its seconds"    "$r" "d['alpha_seconds']==10"
+  jhas "tokens under a thousand are spelled out" "$r" "d['tokens_small']=='999/1'"
+  jhas "and thousands are shortened"           "$r" "d['tokens_k']=='45.8k/95'"
+  jhas "and millions too"                      "$r" "d['tokens_m']=='2.5M/0'"
+  jhas "no usage reads as no usage"            "$r" "d['tokens_none']=='-/-'"
+  jhas "the page says what the terminal says"  "$r" "d['doing_cmd']['code']=='cat x.py'"
+  jhas "a failure says why on the row"         "$r" "d['doing_failed']['text']=='model not supported'"
+  jhas "and a queued agent says what it waits for" "$r" "'free slot' in d['doing_queued']['text']"
+  jhas "an empty run draws nothing"            "$r" "d['empty']==0"
+else
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do
+    ok "chart arithmetic (skipped: no node on this machine)"
+  done
+fi
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

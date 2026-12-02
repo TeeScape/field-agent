@@ -40,7 +40,7 @@ sys.path.insert(0, HERE)
 import runner  # noqa: E402
 
 SERVER_NAME = "field-agent"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.7.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 

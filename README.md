@@ -174,6 +174,25 @@ setup report. It polls; it holds no state of its own; every number on it is read
 through `read_agent` at the moment it is asked for, so the page and the terminal cannot
 disagree about what is happening.
 
+Two charts sit above the log, drawn as inline SVG from the same data the table shows:
+
+- **Tokens, per agent** — ranked horizontal bars in one hue, because the job is magnitude and
+  a single series needs no legend and nothing to tell apart. An agent that has reported no
+  usage gets a track and the words "none reported yet", never a zero-width bar: a bar of
+  nothing reads as "it used nothing", and what is true is that codex has not said yet.
+- **When they ran** — one lane per agent on a shared time axis, from the moment the run was
+  written. Grey is the wait for a free slot, and bars that line up ran at the same time. A
+  duration alone cannot say whether two agents overlapped, which is the one question
+  `max_parallel` exists to answer; this is why `read_agent` reports `started_at`, `ended_at`
+  and `queued_at` rather than only `duration_s`.
+
+The two colours that carry meaning — `#007aff` for a bar and the reserved `#c32f2f` for a
+failure — were put through the palette validator together rather than eyeballed: deutan ΔE
+31.3, normal-vision ΔE 36.8, both over 3:1 against white. The grey is de-emphasis, not a
+series, and always arrives with a direct label. The geometry behind both charts is two
+functions that take data and return numbers, so the suite checks the arithmetic with node and
+no browser; the drawing on top of them is checked by looking at it.
+
 **The security of it, since this is the only part of field-agent that opens a socket and what
 is on the other side of a socket can spend money.** Each of these is a test, not a claim:
 
@@ -390,7 +409,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-371 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+399 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

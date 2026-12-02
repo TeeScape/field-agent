@@ -12,6 +12,7 @@
 'use strict';
 
 var TOKEN = (function () {
+  if (typeof location === 'undefined') { return ''; }   // under a test runner
   var m = /[?&]t=([a-f0-9]+)/.exec(location.search || '');
   var t = m ? m[1] : '';
   if (m) {
@@ -99,6 +100,182 @@ function doingOf(a) {
   if (a.state === 'starting') { return { text: 'starting up' }; }
   if (a.state === 'done') { return { text: 'finished, report is in' }; }
   return { text: 'no output yet' };
+}
+
+/* ---------------------------------------------------------------- charts
+ *
+ * The geometry is worked out in these two functions and nowhere else, so the
+ * suite can check the arithmetic with no browser involved. Drawing is the
+ * boring part underneath.
+ *
+ * Form, deliberately: ranked horizontal bars in ONE hue for the tokens, which
+ * is the magnitude job, so no legend and no second colour to tell apart; and
+ * interval bars on one shared time axis for the timing, because a duration
+ * alone cannot say whether two agents ran at the same time, which is the one
+ * question max_parallel exists to answer.
+ *
+ * An agent that has reported no usage gets a track and the words "none yet",
+ * never a zero-width bar: a bar of nothing reads as "it used nothing", and
+ * what is true is that codex has not said yet.
+ */
+
+function tokenBars(agents) {
+  var rows = agents.map(function (a) {
+    var tok = a.tokens || {};
+    var inp = typeof tok.input_tokens === 'number' ? tok.input_tokens : null;
+    var outp = typeof tok.output_tokens === 'number' ? tok.output_tokens : null;
+    return { name: a.name, state: a.state, input: inp, output: outp,
+             reported: inp !== null };
+  });
+  var max = 0;
+  rows.forEach(function (r) { if (r.input > max) { max = r.input; } });
+  rows.forEach(function (r) {
+    r.pct = (max > 0 && r.reported) ? (r.input * 100 / max) : 0;
+  });
+  rows.sort(function (x, y) {
+    if (y.pct !== x.pct) { return y.pct - x.pct; }
+    return x.name < y.name ? -1 : 1;
+  });
+  return { rows: rows, max: max, any: max > 0 };
+}
+
+function timeline(agents, now) {
+  var lanes = [];
+  var t0 = null;
+  var t1 = null;
+  agents.forEach(function (a) {
+    var begin = a.queued_at || a.started_at;
+    var ran = a.started_at || null;
+    var end = a.ended_at || (ran ? now : null);
+    if (begin === null || begin === undefined) { return; }
+    if (t0 === null || begin < t0) { t0 = begin; }
+    var last = end || begin;
+    if (t1 === null || last > t1) { t1 = last; }
+    lanes.push({ name: a.name, state: a.state, begin: begin, ran: ran, end: end,
+                 live: !a.ended_at && !!ran });
+  });
+  if (!lanes.length) { return { lanes: [], span: 0, t0: 0, t1: 0 }; }
+  var span = Math.max(1, t1 - t0);
+  lanes.forEach(function (l) {
+    var runFrom = l.ran === null ? l.begin : l.ran;
+    l.waitLeft = (l.begin - t0) * 100 / span;
+    l.waitWidth = Math.max(0, (runFrom - l.begin) * 100 / span);
+    l.left = (runFrom - t0) * 100 / span;
+    l.width = l.end === null ? 0 : Math.max(0.6, (l.end - runFrom) * 100 / span);
+    l.seconds = l.end === null ? null : Math.round((l.end - runFrom) * 10) / 10;
+  });
+  return { lanes: lanes, span: span, t0: t0, t1: t1 };
+}
+
+function svgEl(name, attrs) {
+  var node = document.createElementNS('http://www.w3.org/2000/svg', name);
+  Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+  return node;
+}
+
+function titled(node, text) {
+  var t = svgEl('title', {});
+  t.textContent = text;
+  node.appendChild(t);
+  return node;
+}
+
+var LANE = 22, BAR = 10, PAD_LEFT = 104, PAD_RIGHT = 92;
+
+function drawTokens(agents) {
+  var host = el('chart-tokens');
+  host.textContent = '';
+  var data = tokenBars(agents);
+  if (!data.rows.length) { return; }
+  var width = Math.max(360, host.clientWidth || 720);
+  var height = data.rows.length * LANE + 8;
+  var svg = svgEl('svg', { width: '100%', height: height,
+                           viewBox: '0 0 ' + width + ' ' + height,
+                           role: 'img', preserveAspectRatio: 'none' });
+  svg.appendChild(titled(svgEl('g', {}), 'Tokens read by each agent of this run'));
+  var plot = width - PAD_LEFT - PAD_RIGHT;
+  data.rows.forEach(function (r, i) {
+    var y = i * LANE + 4;
+    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR, 'text-anchor': 'end',
+                                class: 'c-name' });
+    label.textContent = r.name;
+    svg.appendChild(label);
+    svg.appendChild(svgEl('rect', { x: PAD_LEFT, y: y + 2, width: plot, height: BAR - 4,
+                                    rx: 2, class: 'c-track' }));
+    if (r.reported) {
+      var w = Math.max(2, plot * r.pct / 100);
+      var bar = svgEl('rect', { x: PAD_LEFT, y: y, width: w, height: BAR, rx: 4,
+                                class: 'c-bar' + (r.state === 'failed' ? ' bad' : '') });
+      svg.appendChild(titled(bar, r.name + ': ' + r.input + ' in, ' + r.output + ' out'));
+      var value = svgEl('text', { x: PAD_LEFT + w + 8, y: y + BAR, class: 'c-value' });
+      value.textContent = shortTokens({ input_tokens: r.input, output_tokens: r.output });
+      svg.appendChild(value);
+    } else {
+      var none = svgEl('text', { x: PAD_LEFT + 4, y: y + BAR, class: 'c-none' });
+      none.textContent = 'none reported yet';
+      svg.appendChild(none);
+    }
+  });
+  host.appendChild(svg);
+  el('tokens-note').textContent = data.any
+    ? 'In / out, per agent. Output is a few hundred tokens against tens of thousands read, '
+      + 'which is the shape of the work and not a drawing error.'
+    : 'No agent has reported usage yet.';
+}
+
+function drawTimeline(agents) {
+  var host = el('chart-time');
+  host.textContent = '';
+  var data = timeline(agents, Date.now() / 1000);
+  if (!data.lanes.length) { return; }
+  var width = Math.max(360, host.clientWidth || 720);
+  var height = data.lanes.length * LANE + 26;
+  var svg = svgEl('svg', { width: '100%', height: height,
+                           viewBox: '0 0 ' + width + ' ' + height,
+                           role: 'img', preserveAspectRatio: 'none' });
+  svg.appendChild(titled(svgEl('g', {}), 'When each agent of this run ran'));
+  var plot = width - PAD_LEFT - PAD_RIGHT;
+  data.lanes.forEach(function (l, i) {
+    var y = i * LANE + 4;
+    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR, 'text-anchor': 'end',
+                                class: 'c-name' });
+    label.textContent = l.name;
+    svg.appendChild(label);
+    if (l.waitWidth > 0.4) {
+      var wait = svgEl('rect', { x: PAD_LEFT + plot * l.waitLeft / 100, y: y + 3,
+                                 width: Math.max(1, plot * l.waitWidth / 100),
+                                 height: BAR - 6, rx: 2, class: 'c-wait' });
+      svg.appendChild(titled(wait, l.name + ' waited for a free slot'));
+    }
+    if (l.width > 0) {
+      var bar = svgEl('rect', { x: PAD_LEFT + plot * l.left / 100, y: y,
+                                width: Math.max(2, plot * l.width / 100), height: BAR,
+                                rx: 4, class: 'c-bar' + (l.state === 'failed' ? ' bad' : '') });
+      svg.appendChild(titled(bar, l.name + ': ' + (l.seconds === null ? 'running' : l.seconds + 's')));
+      var value = svgEl('text', { x: PAD_LEFT + plot * (l.left + l.width) / 100 + 8,
+                                  y: y + BAR, class: 'c-value' });
+      value.textContent = l.live ? 'running' : (l.seconds + 's');
+      svg.appendChild(value);
+    } else {
+      var none = svgEl('text', { x: PAD_LEFT + plot * l.waitLeft / 100 + 4, y: y + BAR,
+                                 class: 'c-none' });
+      none.textContent = 'not started';
+      svg.appendChild(none);
+    }
+  });
+  var axis = svgEl('line', { x1: PAD_LEFT, x2: PAD_LEFT + plot,
+                             y1: height - 16, y2: height - 16, class: 'c-axis' });
+  svg.appendChild(axis);
+  [0, 0.5, 1].forEach(function (f) {
+    var t = svgEl('text', { x: PAD_LEFT + plot * f, y: height - 4,
+                            'text-anchor': f === 0 ? 'start' : (f === 1 ? 'end' : 'middle'),
+                            class: 'c-tick' });
+    t.textContent = Math.round(data.span * f * 10) / 10 + 's';
+    svg.appendChild(t);
+  });
+  host.appendChild(svg);
+  el('time-note').textContent = 'From the moment the run was written. Grey is the wait for a '
+    + 'free slot; bars that line up ran at the same time.';
 }
 
 function cell(row, text, cls) {
@@ -214,6 +391,8 @@ function poll() {
       el('version').textContent = data.version;
       drawRuns(data);
       drawAgents(data);
+      drawTokens(data.agents);
+      drawTimeline(data.agents);
     })
     .catch(function (err) {
       state.failedPolls += 1;
@@ -378,4 +557,12 @@ function start() {
   state.timer = setInterval(poll, 1500);
 }
 
-start();
+if (typeof module !== 'undefined' && module.exports) {
+  // For the suite: the geometry above is arithmetic, and arithmetic can be
+  // checked without a browser.
+  module.exports = { tokenBars: tokenBars, timeline: timeline,
+                     shortTokens: shortTokens, doingOf: doingOf };
+}
+if (typeof document !== 'undefined') {
+  start();
+}

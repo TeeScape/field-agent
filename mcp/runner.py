@@ -655,6 +655,12 @@ def read_agent(job_dir):
         "report_path": os.path.join(job_dir, "final.txt") if report is not None else None,
         "start_error": meta.get("start_error"),
         "duration_s": round(ended - started, 1) if (started and ended) else None,
+        # The two ends of the bar, for anything drawing a timeline: a duration
+        # alone cannot say whether two agents ran at the same time, which is
+        # the whole question max_parallel exists to answer.
+        "started_at": started,
+        "ended_at": ended,
+        "queued_at": meta.get("queued_at"),
         "stderr_tail": slurp("stderr.log", 2000),
     }
 
