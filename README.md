@@ -260,6 +260,16 @@ is on the other side of a socket can spend money.** Each of these is a test, not
 - Nothing takes a path from the request: three files are served by name from a dict, so there
   is no traversal to get wrong.
 
+**Dark mode is selected, not flipped.** It follows the machine until you press the theme
+button in the rail, which cycles system → light → dark and is remembered. Every value in it was
+chosen against the dark surface and measured rather than derived by inverting the light one:
+the accent is `#d07a58`, inside the dark lightness band — where the light coral is not — and
+5.21:1 against the card, which is enough for the text it also has to be; ink 13.47:1, muted
+6.50:1, the three states 6.59:1 to 8.76:1. The surfaces stay warm, because a warm paper that
+turns cold grey at night is two products. The suite checks the stylesheet structurally: every
+token whose value is a colour exists in both themes, the follow-the-system block matches the
+override one, and no colour is left outside either.
+
 No CDN, no webfont fetch, no framework, no build step — the page's own `Content-Security-Policy`
 forbids every origin but itself. The design is the project default (DIS v1, Modern SaaS flat):
 hairline borders rather than shadows, solid `#007aff`, square-ish badges, underline tabs,
@@ -459,7 +469,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-464 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+473 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

@@ -2059,6 +2059,13 @@ d.jobs_collide = app.parseJobs("read the readme\n", {"read-readme": 1});
 d.jobs_many_commas = app.parseJobs("a, b: look at src\nc: look at tests", {});
 d.jobs_twice = app.parseJobs("a: first\na: second", {});
 d.cmd_send_bare = app.parseLine("send");
+d.theme_cycle = ["system", "light", "dark"].map(app.nextTheme);
+d.theme_unknown = app.nextTheme("nonsense");
+d.theme_system_dark = app.resolveTheme(null, true);
+d.theme_system_light = app.resolveTheme(null, false);
+d.theme_override = [app.resolveTheme("light", true), app.resolveTheme("dark", false)];
+d.theme_labels = [app.themeLabel(null, true), app.themeLabel(null, false),
+                  app.themeLabel("light", true), app.themeLabel("dark", false)];
 d.cmd_slash = app.parseLine("/help");
 d.cmd_follow = app.parseLine("followup reviewer: and now what");
 d.cmd_resume = app.parseLine("resume reviewer: and now what");
@@ -2112,6 +2119,11 @@ console.log(JSON.stringify(d));')
   jhas "and those two share their brief"   "$r" "d['jobs_many_commas'][0]['prompt']==d['jobs_many_commas'][1]['prompt']=='look at src'"
   jhas "a name typed twice is left to the server" "$r" "[j['name'] for j in d['jobs_twice']]==['a','a']"
   jhas "send with nothing after it asks for a brief" "$r" "d['cmd_send_bare']['verb'] is None and 'needs a brief' in d['cmd_send_bare']['error']"
+  jhas "the theme button cycles all three"  "$r" "d['theme_cycle']==['light','dark','system']"
+  jhas "and anything unexpected starts over" "$r" "d['theme_unknown']=='light'"
+  jhas "with nothing chosen, the machine decides" "$r" "d['theme_system_dark']=='dark' and d['theme_system_light']=='light'"
+  jhas "a choice overrules the machine"      "$r" "d['theme_override']==['light','dark']"
+  jhas "and the button says which it is"     "$r" "'following the system (dark)' in d['theme_labels'][0] and d['theme_labels'][3]=='Theme: dark'"
   jhas "a slash in front is allowed"      "$r" "d['cmd_slash']['verb']=='help'"
   jhas "followup and resume are one verb" "$r" "d['cmd_follow']==d['cmd_resume'] and d['cmd_follow']['verb']=='followup'"
   jhas "stop with no name means all"      "$r" "d['cmd_stop_all']['name'] is None"
@@ -2132,8 +2144,50 @@ console.log(JSON.stringify(d));')
   jhas "every generated name fits NAME_RE" "$r" "all(__import__('re').match(r'^[a-z0-9][a-z0-9_-]{0,31}$', n) for n in [d['auto_plain'],d['auto_long'],d['auto_thai'],d['auto_punct'],d['auto_taken']])"
   jhas "followup without one is refused"  "$r" "d['cmd_half']['verb'] is None and 'needs a name' in d['cmd_half']['error']"
 else
-  for _ in $(seq 1 54); do ok "the application words (skipped: no node)"; done
+  for _ in $(seq 1 59); do ok "the application words (skipped: no node)"; done
 fi
+
+# Dark is selected, not flipped: every token the light theme defines has to
+# exist in the dark one too, or something falls back to a light value on a
+# dark surface and is invisible. This is a structural check of the stylesheet
+# itself, because that is where the mistake would be.
+echo "both themes are complete"
+r=$(cd "$WORK" && python3 - <<'EOF' 2>/dev/null
+import json, os, re
+css = open(os.path.join(os.environ["ROOT"], "web", "app.css")).read()
+
+def block(selector):
+    i = css.index(selector)
+    j = css.index("}", i)
+    return css[i:j]
+
+def tokens(text):
+    found = re.findall(r"(--[a-z-]+)\s*:\s*([^;]+);", text)
+    # Fonts and radii belong to the page, not to a theme, and asking the dark
+    # block to repeat them would be asking for the wrong thing. Only a token
+    # whose value IS a colour has to exist in both.
+    return set(n for n, v in found if "#" in v)
+
+light = tokens(block(":root {"))
+dark = tokens(block(':root[data-theme="dark"] {'))
+media = re.search(r'@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\) \{(.*?)\n  \}', css, re.S)
+followed = tokens(media.group(1)) if media else set()
+hard = re.findall(r":\s*(#[0-9a-fA-F]{3,8})\s*;", css)
+# the hex values inside the two theme blocks are the definitions themselves
+defined = set(re.findall(r"#[0-9a-fA-F]{3,8}", block(":root {"))) | \
+          set(re.findall(r"#[0-9a-fA-F]{3,8}", block(':root[data-theme="dark"] {'))) | \
+          (set(re.findall(r"#[0-9a-fA-F]{3,8}", media.group(1))) if media else set())
+loose = sorted(set(h for h in hard if h not in defined and h.lower() not in ("#fff", "#ffffff")))
+print(json.dumps({"light": len(light), "dark": len(dark),
+                  "missing_in_dark": sorted(light - dark),
+                  "followed_matches": sorted(dark) == sorted(followed),
+                  "loose_colours": loose}))
+EOF
+)
+jhas "the light theme defines its colours"  "$r" "d['light']>=20"
+jhas "and the dark one defines every one"  "$r" "d['missing_in_dark']==[]"
+jhas "the system-follow block is the same" "$r" "d['followed_matches'] is True"
+jhas "and no colour is left outside them"  "$r" "d['loose_colours']==[]"
 
 echo "the steps reach the page"
 r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \

@@ -271,6 +271,32 @@ function parseLine(line) {
   return { verb: 'send', rest: raw };
 }
 
+/* ------------------------------------------------------------ pure: theme */
+
+/* Three states, in one button: follow the machine, or override it either way.
+ * "system" is the default rather than a guess at what the user wants, and it
+ * is the only one that changes when the machine does. */
+var THEMES = ['system', 'light', 'dark'];
+
+function nextTheme(current) {
+  // Anything unrecognised counts as "system", so the next press starts the
+  // cycle rather than appearing to do nothing.
+  var i = THEMES.indexOf(current);
+  if (i < 0) { i = 0; }
+  return THEMES[(i + 1) % THEMES.length];
+}
+
+function resolveTheme(stored, prefersDark) {
+  if (stored === 'light' || stored === 'dark') { return stored; }
+  return prefersDark ? 'dark' : 'light';
+}
+
+function themeLabel(stored, prefersDark) {
+  if (stored === 'light') { return 'Theme: light'; }
+  if (stored === 'dark') { return 'Theme: dark'; }
+  return 'Theme: following the system (' + (prefersDark ? 'dark' : 'light') + ')';
+}
+
 /* ------------------------------------------------------------ pure: charts */
 
 function tokenBars(agents) {
@@ -320,7 +346,9 @@ function timeline(agents, now) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { tokenBars: tokenBars, timeline: timeline, shortTokens: shortTokens,
                      describeStep: describeStep, nowLine: nowLine, parseLine: parseLine,
-                     autoName: autoName, parseJobs: parseJobs };
+                     autoName: autoName, parseJobs: parseJobs,
+                     nextTheme: nextTheme, resolveTheme: resolveTheme,
+                     themeLabel: themeLabel };
 }
 
 /* ------------------------------------------------------------ the DOM */
@@ -816,7 +844,49 @@ function submit() {
   render();
 }
 
+function prefersDark() {
+  try {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch (e) {
+    return false;
+  }
+}
+
+function applyTheme() {
+  var stored = null;
+  try { stored = localStorage.getItem('field-agent-theme'); } catch (e) { stored = null; }
+  var dark = prefersDark();
+  // The attribute is set only for an override. Left off, the media query in
+  // the stylesheet does the work, so the page follows the machine live.
+  if (stored === 'light' || stored === 'dark') {
+    document.documentElement.setAttribute('data-theme', stored);
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+  }
+  var button = el('theme');
+  if (button) { button.textContent = themeLabel(stored, dark); }
+  return resolveTheme(stored, dark);
+}
+
+function cycleTheme() {
+  var stored = null;
+  try { stored = localStorage.getItem('field-agent-theme'); } catch (e) { stored = null; }
+  var next = nextTheme(stored === 'light' || stored === 'dark' ? stored : 'system');
+  try {
+    if (next === 'system') { localStorage.removeItem('field-agent-theme'); }
+    else { localStorage.setItem('field-agent-theme', next); }
+  } catch (e) { /* a browser with storage off still gets the change, just not kept */ }
+  applyTheme();
+  render();
+}
+
 function start() {
+  applyTheme();
+  el('theme').addEventListener('click', cycleTheme);
+  try {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) { mq.addEventListener('change', applyTheme); }
+  } catch (e) { /* older browser: the page still follows on reload */ }
   if (!TOKEN) {
     state.stream.push({ kind: 'note', bad: true, at: new Date(),
                         text: 'This page was opened without the token from the link the server '

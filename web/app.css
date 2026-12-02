@@ -31,6 +31,9 @@
   --bad-soft: #fbeeec;
   --wait: #8a6d3b;
   --wait-soft: #f8f1e3;
+  --wait-line: #eadcc0;
+  --ok-line: #cfe3d6;
+  --bad-line: #f0d2ce;
   --r-sm: 6px;
   --r-md: 10px;
   --r-lg: 14px;
@@ -38,6 +41,87 @@
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --sans: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', 'Roboto', sans-serif;
   --serif: ui-serif, Georgia, 'Iowan Old Style', 'Times New Roman', serif;
+  --hover: #ece8e0;
+  --track: #f0ece5;
+  --waitbar: #e4ded3;
+  --hatch-ink: #ffffff;
+  color-scheme: light;
+}
+
+/* Dark is SELECTED, not flipped. Every value below was chosen against the
+ * dark surface and measured, not derived by inverting the light one:
+ *
+ *   #d07a58  the accent and the chart bar. Inside the dark lightness band
+ *            (OKLCH L 0.48-0.67, where the light band is 0.43-0.77, so the
+ *            light coral does NOT belong here) and 5.21:1 against the card,
+ *            which is enough for the text it also has to be.
+ *   #ece7e0  ink, 13.47:1.   #a9a197 muted, 6.50:1.   #8a8178 faint, 4.33:1.
+ *   #6fbf8e  done 7.51:1.    #f0857c failed 6.59:1.   #dab877 waiting 8.76:1.
+ *
+ * Nothing here is a filter() or an invert. The surfaces stay warm, because a
+ * warm paper that turns cold grey at night is two products.
+ */
+:root[data-theme="dark"] {
+  --wait-line: #4a3c22;
+  --ok-line: #2c4433;
+  --bad-line: #4a2b27;
+  --paper: #1a1816;
+  --card: #211e1c;
+  --rail: #171513;
+  --ink: #ece7e0;
+  --muted: #a9a197;
+  --faint: #8a8178;
+  --line: #342f2a;
+  --line-strong: #453e37;
+  --accent: #d07a58;
+  --accent-deep: #e08a68;
+  --accent-soft: #33231c;
+  --accent-line: #5a3a2b;
+  --ok: #6fbf8e;
+  --ok-soft: #1c2a21;
+  --bad: #f0857c;
+  --bad-soft: #2e1d1b;
+  --wait: #dab877;
+  --wait-soft: #2b2318;
+  --hover: #2a2522;
+  --track: #2b2621;
+  --waitbar: #39322b;
+  --hatch-ink: #211e1c;
+  color-scheme: dark;
+}
+
+
+/* And when nothing has been chosen, follow the machine - the same values,
+ * selected by the query instead of the attribute. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+  --wait-line: #4a3c22;
+  --ok-line: #2c4433;
+  --bad-line: #4a2b27;
+  --paper: #1a1816;
+  --card: #211e1c;
+  --rail: #171513;
+  --ink: #ece7e0;
+  --muted: #a9a197;
+  --faint: #8a8178;
+  --line: #342f2a;
+  --line-strong: #453e37;
+  --accent: #d07a58;
+  --accent-deep: #e08a68;
+  --accent-soft: #33231c;
+  --accent-line: #5a3a2b;
+  --ok: #6fbf8e;
+  --ok-soft: #1c2a21;
+  --bad: #f0857c;
+  --bad-soft: #2e1d1b;
+  --wait: #dab877;
+  --wait-soft: #2b2318;
+  --hover: #2a2522;
+  --track: #2b2621;
+  --waitbar: #39322b;
+  --hatch-ink: #211e1c;
+  color-scheme: dark;
+  }
 }
 
 * { box-sizing: border-box; }
@@ -99,9 +183,21 @@ html, body {
   font-family: var(--mono);
   font-size: 11.5px;
 }
-.runs button:hover { background: #ece8e0; color: var(--ink); }
+.runs button:hover { background: var(--hover); color: var(--ink); }
 .runs button[aria-current=true] { background: var(--card); border-color: var(--line-strong); color: var(--ink); }
 .runs button .when { display: block; font-family: var(--sans); font-size: 11px; color: var(--faint); }
+.rail .theme {
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  padding: 5px 9px;
+  cursor: pointer;
+}
+.rail .theme:hover { background: var(--hover); color: var(--ink); border-color: var(--line-strong); }
 .rail .foot { color: var(--faint); font-size: 11px; padding: 0 8px; }
 .rail .foot code { font-family: var(--mono); font-size: 10.5px; }
 
@@ -175,9 +271,9 @@ html, body {
   border: 1px solid transparent;
 }
 .state.running, .state.starting { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
-.state.queued, .state.planned { background: var(--wait-soft); color: var(--wait); border-color: #eadcc0; }
-.state.done { background: var(--ok-soft); color: var(--ok); border-color: #cfe3d6; }
-.state.failed { background: var(--bad-soft); color: var(--bad); border-color: #f0d2ce; }
+.state.queued, .state.planned { background: var(--wait-soft); color: var(--wait); border-color: var(--wait-line); }
+.state.done { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-line); }
+.state.failed { background: var(--bad-soft); color: var(--bad); border-color: var(--bad-line); }
 
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .state.running .dot, .state.starting .dot { animation: pulse 1.4s ease-in-out infinite; }
@@ -195,7 +291,7 @@ html, body {
   padding: 0 4px;
 }
 
-.steps { border-top: 1px solid var(--line); background: #fcfbf9; }
+.steps { border-top: 1px solid var(--line); background: var(--paper); }
 .steps > button { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: var(--muted); padding: 8px 14px; cursor: pointer; }
 .steps > button:hover { color: var(--ink); }
 .steps ol { margin: 0; padding: 0 14px 12px 34px; }
@@ -232,8 +328,8 @@ button.act:focus-visible, textarea:focus-visible, .runs button:focus-visible {
   outline-offset: 1px;
 }
 
-.confirm { background: var(--wait-soft); border: 1px solid #eadcc0; border-radius: var(--r-lg); padding: 12px 14px; margin-bottom: 10px; }
-.confirm p { margin: 0 0 10px; color: #6f5527; }
+.confirm { background: var(--wait-soft); border: 1px solid var(--wait-line); border-radius: var(--r-lg); padding: 12px 14px; margin-bottom: 10px; }
+.confirm p { margin: 0 0 10px; color: var(--wait); }
 .confirm .buttons { display: flex; gap: 8px; }
 
 /* ---------------------------------------------------------------- composer */
@@ -290,9 +386,9 @@ button.act:focus-visible, textarea:focus-visible, .runs button:focus-visible {
 
 .c-bar { fill: var(--accent); }
 .c-bar.bad { fill: var(--accent); }
-.c-hatch { stroke: #fff; stroke-width: 1.6; opacity: 0.85; }
-.c-track { fill: #f0ece5; }
-.c-wait { fill: #e4ded3; }
+.c-hatch { stroke: var(--hatch-ink); stroke-width: 1.6; opacity: 0.85; }
+.c-track { fill: var(--track); }
+.c-wait { fill: var(--waitbar); }
 .c-axis { stroke: var(--line-strong); stroke-width: 1; }
 .c-name, .c-value, .c-none, .c-tick { font-family: var(--mono); font-size: 10.5px; dominant-baseline: middle; }
 .c-name { fill: var(--ink); }
