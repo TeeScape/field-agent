@@ -43,6 +43,7 @@ STALE_AFTER = 12 * 3600      # a "running" agent older than this with no exit is
 # claimed it is assumed gone. It covers one spawn, not one turn.
 HANDOVER = 120
 REPORT_LIMIT = 64 * 1024     # of an agent's report, into a tool result
+MAX_STEPS = 60               # of an agent's steps, into whatever is watching
 # A ceiling on any single read off disk. meta.json and argv.json are small;
 # this is here so a file that is not cannot take the server with it.
 MAX_FILE_READ = 4 * 1024 * 1024
@@ -437,7 +438,11 @@ def read_events(path):
            # else: a shell command it ran, a message it wrote, a file it
            # changed. The last one is the honest answer to "what is it doing",
            # and it is free - this function already reads every line.
-           "activity": None}
+           "activity": None,
+           # Every step the agent has taken, in order, for a screen that shows
+           # the work rather than a state word. Capped: a long turn is
+           # hundreds of items and this travels into a page on every poll.
+           "steps": []}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -475,6 +480,20 @@ def read_events(path):
                     item = ev.get("item")
                     if isinstance(item, dict):
                         out["activity"] = _describe(item, kind == "item.started")
+                        # One entry per piece of work, not per event: codex
+                        # reports the same item started and then completed, and
+                        # a list that showed both would read as the agent doing
+                        # everything twice.
+                        step = dict(out["activity"])
+                        step["id"] = item.get("id")
+                        step["done"] = (kind == "item.completed")
+                        for seen in out["steps"]:
+                            if seen.get("id") is not None and seen["id"] == step["id"]:
+                                seen.update(step)
+                                break
+                        else:
+                            out["steps"].append(step)
+                        del out["steps"][:-MAX_STEPS]
                 elif kind == "turn.completed":
                     out["turns"] += 1
                     if isinstance(ev.get("usage"), dict):
@@ -651,6 +670,7 @@ def read_agent(job_dir):
         # else. None means codex's own default was used.
         "model": meta.get("model"),
         "activity": ev["activity"],
+        "steps": ev["steps"],
         "report_truncated": truncated,
         "report_path": os.path.join(job_dir, "final.txt") if report is not None else None,
         "start_error": meta.get("start_error"),

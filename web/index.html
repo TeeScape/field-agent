@@ -8,115 +8,42 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<div class="wrap">
+<div class="app">
 
-  <header class="bar">
-    <span class="brand">field-agent</span>
-    <span class="version" id="version"></span>
-    <span class="spacer"></span>
-    <label for="run">Run</label>
-    <select id="run"></select>
-    <button id="refresh">Refresh</button>
-  </header>
+  <aside class="rail">
+    <div class="brand">field-agent<small id="version"></small></div>
+    <button class="act quiet" id="new-run" style="text-align:left">Start a new run</button>
+    <h3>Runs</h3>
+    <div class="runs" id="runs"></div>
+    <div class="foot">
+      On <code>127.0.0.1</code> only. Opening a run starts anything it left queued,
+      exactly as <code>field-agent collect</code> does.
+    </div>
+  </aside>
 
-  <div class="tabs" role="tablist">
-    <button role="tab" aria-selected="true" data-tab="agents">Agents</button>
-    <button role="tab" aria-selected="false" data-tab="send">Send</button>
-    <button role="tab" aria-selected="false" data-tab="setup">Setup</button>
-  </div>
-
-  <section id="tab-agents">
-    <div class="panel">
-      <h2><span id="tally">reading</span></h2>
-      <div class="progress" aria-hidden="true"><i id="bar" style="width:0%"></i></div>
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th><th>State</th><th>Model</th><th class="num">Tokens</th>
-            <th class="num">Time</th><th>Doing</th><th></th>
-          </tr>
-        </thead>
-        <tbody id="agents"></tbody>
-      </table>
-      <div class="empty" id="no-agents" hidden>No agents in this run yet.</div>
+  <main class="main">
+    <div class="topline">
+      <strong id="run-name">no run yet</strong>
+      <span id="run-tally"></span>
+      <span class="spacer"></span>
+      <button class="act quiet" id="stop-all" hidden>Stop everything running</button>
     </div>
 
-    <div class="panel">
-      <h2>Tokens</h2>
-      <div class="body">
-        <div id="chart-tokens" class="chart"></div>
-        <p class="hint small" id="tokens-note"></p>
+    <div class="stream" id="stream">
+      <div class="inner" id="inner"></div>
+    </div>
+
+    <div class="composer">
+      <div class="inner">
+        <textarea id="box" rows="1" placeholder="send reviewer: read src/ and tell me what is wrong" autofocus></textarea>
+        <div class="under">
+          <span class="hint" id="hint">Enter to send, Shift+Enter for a new line. <code>help</code> lists what you can type.</span>
+          <span class="spacer"></span>
+          <button class="act primary" id="go">Send</button>
+        </div>
       </div>
     </div>
-
-    <div class="panel">
-      <h2>When they ran</h2>
-      <div class="body">
-        <div id="chart-time" class="chart"></div>
-        <p class="hint small" id="time-note"></p>
-      </div>
-    </div>
-
-    <div class="panel">
-      <h2>What happened</h2>
-      <div class="body"><ul class="log" id="log"></ul></div>
-    </div>
-  </section>
-
-  <section id="tab-send" hidden>
-    <div class="panel">
-      <h2>Send an agent</h2>
-      <div class="body">
-        <div class="row">
-          <div><label for="name">Name</label><br><input type="text" id="name" placeholder="reviewer" size="16"></div>
-          <div class="grow"><label for="cwd">Working directory</label><br>
-            <input type="text" id="cwd" class="grow" style="width:100%" placeholder="defaults to where the server was started"></div>
-        </div>
-        <div class="row">
-          <div class="grow" style="flex-basis:100%">
-            <label for="prompt">The brief</label><br>
-            <textarea id="prompt" placeholder="It starts cold in that directory with none of this page's context, and it cannot ask you a question. Spell out the paths and the shape of the answer you want."></textarea>
-          </div>
-        </div>
-        <div class="row">
-          <div><label for="model">Model</label><br>
-            <input type="text" id="model" size="18" placeholder="codex's default"></div>
-          <div><label for="parallel">At once</label><br>
-            <input type="number" id="parallel" min="1" max="6" value="3" style="width:72px"></div>
-          <label><input type="checkbox" id="writable"> may write in that directory</label>
-          <label><input type="checkbox" id="worktree"> in a throwaway git worktree</label>
-        </div>
-        <div class="row">
-          <button id="dry">Dry run</button>
-          <button id="send" class="primary">Send</button>
-          <span class="hint small" id="send-hint">A send spends one turn of your ChatGPT allowance.</span>
-        </div>
-        <div class="row" id="confirm-row" hidden>
-          <div class="spend grow">
-            <strong id="confirm-what">Send it?</strong>
-            <span>That spends one turn of your ChatGPT allowance, and a model your plan does not cover fails the agent after it starts.</span>
-          </div>
-          <button id="confirm" class="primary">Yes, send it</button>
-          <button id="cancel">Cancel</button>
-        </div>
-        <pre class="report" id="dry-out" hidden></pre>
-      </div>
-    </div>
-  </section>
-
-  <section id="tab-setup" hidden>
-    <div class="panel">
-      <h2>Setup</h2>
-      <div class="body"><pre class="report" id="setup-out" style="border-top:0">reading</pre></div>
-    </div>
-  </section>
-
-  <p class="hint small">
-    Served by a local process on 127.0.0.1, which is the only interface it binds. Every call
-    carries the token from the link you opened; nothing else on this machine or network can use
-    this page's API. Loading or refreshing this page starts anything the run left queued,
-    exactly as <code>field-agent collect</code> does &mdash; and closing the page stops nothing.
-  </p>
+  </main>
 </div>
 <script src="app.js"></script>
 </body>

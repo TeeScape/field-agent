@@ -158,7 +158,29 @@ because a watch screen is not worth this project's first dependency. The layout 
 function from the agents on disk to a list of lines, which is how the suite asserts on a whole
 screen with no terminal involved; the terminal half gets a real pty.
 
-### In a browser
+### An application
+
+`field-agent serve` is a page you talk to: a composer at the bottom, your typed line in the
+stream, and a card per agent that fills in while it works.
+
+```
+send reviewer: read src/ and tell me what is wrong
+```
+
+The card carries the agent's name, its model, a state with a pulse while it runs, its tokens
+and its elapsed time — and under that, **one line saying what it is doing right now, in words**:
+`Reading README.md`, `Searching for needle in src/`, `Thinking`, `Wrote the answer`. Expand it
+and the whole trail is there, numbered, in the same words. That comes from codex's own event
+stream, which reports its work as items; `read_events` keeps them, one entry per piece of work
+rather than one per event, because codex reports the same item started and then completed and a
+list showing both reads as the agent doing everything twice.
+
+Only `send` and `followup` spend anything, and neither happens on one keystroke: both put a
+question in the stream with **Yes** and **Cancel**, and nothing is sent until you answer. A line
+that is not a command is not guessed at — it says so, and says that nothing was spent.
+
+The two charts are at the end of a run with more than one agent.
+
 
 `field-agent serve` puts the same thing on a local page, for when a terminal is not where you
 are looking.
@@ -409,7 +431,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-399 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+442 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

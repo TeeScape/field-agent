@@ -1,13 +1,18 @@
-/* field-agent, in a browser.
+/* field-agent, as an application.
  *
- * No framework and no build step: the page is small, and a dependency here
- * would be the project's first.
+ * No framework and no build step: a page this size does not need one, and a
+ * dependency here would be the project's first.
  *
  * The token arrives in the URL and is taken out of it on the first line of
  * work, so it is not left in the address bar, in history, or in a referrer.
  * It is sent as a header, never as a query parameter or a form field, which
  * is what stops another site from making one of these calls: it cannot set
  * the header, and the preflight that would ask permission is refused.
+ *
+ * Everything below the API client divides in two. The pure half - what a step
+ * means in English, what a typed line asks for, the geometry of both charts -
+ * takes data and returns data, and the suite checks it with node and no
+ * browser. The other half puts those answers in the DOM.
  */
 'use strict';
 
@@ -21,7 +26,12 @@ var TOKEN = (function () {
   return t;
 })();
 
-var state = { run: null, agents: [], open: {}, timer: null, pending: null, failedPolls: 0 };
+var POLL_MS = 1200;
+
+var state = {
+  run: null, agents: [], byName: {}, runs: [],
+  stream: [], openSteps: {}, model: null, pending: null, timer: null, failed: 0
+};
 
 function api(path, options) {
   options = options || {};
@@ -33,34 +43,14 @@ function api(path, options) {
     body: options.body ? JSON.stringify(options.body) : undefined,
     cache: 'no-store'
   }).then(function (res) {
-    var asText = options.text;
-    return (asText ? res.text() : res.json()).then(function (data) {
-      if (!res.ok) {
-        throw new Error((data && data.error) || ('HTTP ' + res.status));
-      }
+    return (options.text ? res.text() : res.json()).then(function (data) {
+      if (!res.ok) { throw new Error((data && data.error) || ('HTTP ' + res.status)); }
       return data;
-    }, function () {
-      throw new Error('HTTP ' + res.status);
-    });
+    }, function () { throw new Error('HTTP ' + res.status); });
   });
 }
 
-function el(id) { return document.getElementById(id); }
-
-function say(message, bad) {
-  var li = document.createElement('li');
-  if (bad) { li.className = 'bad'; }
-  var at = document.createElement('span');
-  at.className = 'at';
-  at.textContent = new Date().toTimeString().slice(0, 8);
-  li.appendChild(at);
-  li.appendChild(document.createTextNode(message));
-  var log = el('log');
-  log.insertBefore(li, log.firstChild);
-  while (log.children.length > 60) { log.removeChild(log.lastChild); }
-}
-
-/* -------------------------------------------------------------- rendering */
+/* ------------------------------------------------------------ pure: words */
 
 function shortTokens(tok) {
   if (!tok) { return '-/-'; }
@@ -73,65 +63,114 @@ function shortTokens(tok) {
   return one(tok.input_tokens) + '/' + one(tok.output_tokens);
 }
 
-function timeOf(a) {
-  if (a.duration_s !== null && a.duration_s !== undefined) { return a.duration_s + 's'; }
-  if (a.started_at) { return Math.max(0, Math.round(Date.now() / 1000 - a.started_at)) + 's'; }
-  return '-';
-}
-
-/* The same column the terminal screen draws, from the same event stream:
- * what codex is doing, not a restatement of the state word. */
-function doingOf(a) {
-  var act = a.activity;
-  if (a.state === 'queued') { return { text: 'waiting for a free slot' }; }
-  if (a.state === 'planned') { return { text: 'planned, never started' }; }
-  if (a.state === 'failed' && a.error) { return { text: a.error, bad: true }; }
-  if (act && (act.text || act.kind)) {
-    var kind = act.kind || '';
-    if (kind.indexOf('command_execution') === 0) { return { code: act.text || 'a command' }; }
-    if (kind.indexOf('agent_message') === 0 || kind.indexOf('assistant_message') === 0) {
-      return { text: act.text || 'writing' };
+/* What a step actually was, in words a person reads rather than the event
+ * type codex used. The command is the interesting case: "cat x.py" is reading
+ * a file, "grep -rn foo src" is a search, and saying so is the difference
+ * between a screen that shows work and one that shows machinery. */
+function describeStep(step) {
+  if (!step) { return { verb: 'Working', what: '' }; }
+  var kind = (step.kind || '').replace(/\.+$/, '');
+  var text = step.text || '';
+  if (kind === 'command_execution') {
+    var words = text.trim().split(/\s+/);
+    var head = words[0] || '';
+    // Drop the flags, and the numbers that belong to them: `head -n 20 a.py`
+    // is reading a.py, not reading "20 a.py".
+    var tail = words.slice(1).filter(function (w) {
+      return w.charAt(0) !== '-' && !/^\d+$/.test(w);
+    });
+    if (/^(cat|head|tail|less|more|bat)$/.test(head) && tail.length) {
+      return { verb: 'Reading', what: tail.join(' ') };
     }
-    if (kind.indexOf('reasoning') === 0) { return { text: 'thinking: ' + (act.text || '') }; }
-    if (kind.indexOf('file_change') === 0) { return { text: 'editing ' + (act.text || 'files') }; }
-    if (kind.indexOf('web_search') === 0) { return { text: 'searching: ' + (act.text || '') }; }
-    return { text: (kind.replace(/\.+$/, '') + ' ' + (act.text || '')).trim() };
+    if (head === 'sed' && tail.length) { return { verb: 'Reading', what: tail[tail.length - 1] }; }
+    if (/^(grep|rg|ag|ack)$/.test(head) && tail.length) {
+      return { verb: 'Searching for', what: tail[0], where: tail.slice(1).join(' ') };
+    }
+    if (/^(ls|find|tree|fd)$/.test(head)) { return { verb: 'Looking around', what: tail.join(' ') }; }
+    if (head === 'git') { return { verb: 'Running git', what: tail.join(' ') }; }
+    if (/^(wc|sort|uniq|awk|cut)$/.test(head)) { return { verb: 'Counting', what: tail.join(' ') }; }
+    return { verb: 'Running', code: text };
   }
-  if (a.state === 'starting') { return { text: 'starting up' }; }
-  if (a.state === 'done') { return { text: 'finished, report is in' }; }
-  return { text: 'no output yet' };
+  if (kind === 'agent_message' || kind === 'assistant_message') {
+    return { verb: step.done ? 'Wrote' : 'Writing', what: text };
+  }
+  if (kind === 'reasoning') { return { verb: 'Thinking', what: text }; }
+  if (kind === 'file_change') { return { verb: 'Edited', what: text || 'some files' }; }
+  if (kind === 'web_search') { return { verb: 'Searched the web for', what: text }; }
+  if (kind === 'mcp_tool_call') { return { verb: 'Called', what: text }; }
+  if (kind === 'todo_list') { return { verb: 'Planning', what: text }; }
+  return { verb: kind || 'Working', what: text };
 }
 
-/* ---------------------------------------------------------------- charts
- *
- * The geometry is worked out in these two functions and nowhere else, so the
- * suite can check the arithmetic with no browser involved. Drawing is the
- * boring part underneath.
- *
- * Form, deliberately: ranked horizontal bars in ONE hue for the tokens, which
- * is the magnitude job, so no legend and no second colour to tell apart; and
- * interval bars on one shared time axis for the timing, because a duration
- * alone cannot say whether two agents ran at the same time, which is the one
- * question max_parallel exists to answer.
- *
- * An agent that has reported no usage gets a track and the words "none yet",
- * never a zero-width bar: a bar of nothing reads as "it used nothing", and
- * what is true is that codex has not said yet.
- */
+/* One line for what the agent is doing right now, from its last step and its
+ * state. A state word alone ("running") tells the watcher nothing they did
+ * not already know. */
+function nowLine(a) {
+  if (a.state === 'queued') { return { verb: 'Waiting', what: 'for a free slot' }; }
+  if (a.state === 'planned') { return { verb: 'Planned', what: 'never started' }; }
+  if (a.state === 'starting') { return { verb: 'Starting', what: 'codex is coming up' }; }
+  if (a.state === 'failed') { return { verb: 'Failed', what: a.error || 'no reason recorded' }; }
+  if (a.state === 'done') { return { verb: 'Finished', what: 'the answer is below' }; }
+  var steps = a.steps || [];
+  if (!steps.length) { return { verb: 'Reading', what: 'its brief' }; }
+  return describeStep(steps[steps.length - 1]);
+}
+
+/* A typed line. Deliberately not a shell: the prompt is the rest of the line
+ * verbatim, with no quoting rules to get wrong, because a prompt silently cut
+ * at the first unescaped space is a wasted allowance. */
+function parseLine(line) {
+  line = (line || '').trim();
+  if (!line) { return { verb: null }; }
+  if (line.charAt(0) === '/') { line = line.slice(1); }
+  var parts = line.split(/\s+/);
+  var verb = parts[0].toLowerCase();
+  var rest = line.slice(parts[0].length).trim();
+  var alias = { 'follow-up': 'followup', 'follow_up': 'followup', resume: 'followup',
+                refresh: 'collect', ls: 'runs', '?': 'help', h: 'help' };
+  verb = alias[verb] || verb;
+
+  if (verb === 'help' || verb === 'collect' || verb === 'runs') { return { verb: verb }; }
+  if (verb === 'send' || verb === 'followup') {
+    var m = /^([^\s:]+)\s*:?\s*([\s\S]*)$/.exec(rest);
+    if (!m || !m[1] || !m[2].trim()) {
+      return { verb: null,
+               error: verb + ' needs a name and then the brief, like  ' + verb +
+                      ' reviewer: read src/ and tell me what is wrong' };
+    }
+    return { verb: verb, name: m[1], prompt: m[2].trim() };
+  }
+  if (verb === 'stop') { return { verb: 'stop', name: rest.split(/\s+/)[0] || null }; }
+  if (verb === 'report') {
+    if (!rest) { return { verb: null, error: 'report needs an agent name' }; }
+    return { verb: 'report', name: rest.split(/\s+/)[0] };
+  }
+  if (verb === 'use') {
+    if (!rest) { return { verb: null, error: 'use needs a run id' }; }
+    return { verb: 'use', run: rest.split(/\s+/)[0] };
+  }
+  if (verb === 'model') {
+    if (!rest) { return { verb: null, error: 'model needs a name, or the word default' }; }
+    var want = rest.split(/\s+/)[0];
+    return { verb: 'model', model: want === 'default' ? null : want };
+  }
+  return { verb: null,
+           error: 'I do not have a command called "' + parts[0] + '". Type help to see what there is. ' +
+                  'Nothing was sent, and nothing was spent.' };
+}
+
+/* ------------------------------------------------------------ pure: charts */
 
 function tokenBars(agents) {
   var rows = agents.map(function (a) {
     var tok = a.tokens || {};
     var inp = typeof tok.input_tokens === 'number' ? tok.input_tokens : null;
     var outp = typeof tok.output_tokens === 'number' ? tok.output_tokens : null;
-    return { name: a.name, state: a.state, input: inp, output: outp,
-             reported: inp !== null };
+    return { name: a.name, state: a.state, input: inp, output: outp, reported: inp !== null };
   });
   var max = 0;
   rows.forEach(function (r) { if (r.input > max) { max = r.input; } });
-  rows.forEach(function (r) {
-    r.pct = (max > 0 && r.reported) ? (r.input * 100 / max) : 0;
-  });
+  rows.forEach(function (r) { r.pct = (max > 0 && r.reported) ? (r.input * 100 / max) : 0; });
   rows.sort(function (x, y) {
     if (y.pct !== x.pct) { return y.pct - x.pct; }
     return x.name < y.name ? -1 : 1;
@@ -141,8 +180,7 @@ function tokenBars(agents) {
 
 function timeline(agents, now) {
   var lanes = [];
-  var t0 = null;
-  var t1 = null;
+  var t0 = null, t1 = null;
   agents.forEach(function (a) {
     var begin = a.queued_at || a.started_at;
     var ran = a.started_at || null;
@@ -167,402 +205,519 @@ function timeline(agents, now) {
   return { lanes: lanes, span: span, t0: t0, t1: t1 };
 }
 
-function svgEl(name, attrs) {
-  var node = document.createElementNS('http://www.w3.org/2000/svg', name);
-  Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
-  return node;
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { tokenBars: tokenBars, timeline: timeline, shortTokens: shortTokens,
+                     describeStep: describeStep, nowLine: nowLine, parseLine: parseLine };
 }
 
-function titled(node, text) {
+/* ------------------------------------------------------------ the DOM */
+
+function el(id) { return document.getElementById(id); }
+
+function node(tag, cls, text) {
+  var n = document.createElement(tag);
+  if (cls) { n.className = cls; }
+  if (text !== undefined && text !== null) { n.textContent = text; }
+  return n;
+}
+
+function button(label, cls, onClick) {
+  var b = node('button', 'act ' + (cls || ''), label);
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function say(text, bad) {
+  state.stream.push({ kind: 'note', text: text, bad: bad, at: new Date() });
+  render();
+}
+
+function phrase(parent, d) {
+  var verb = node('span', 'verb', d.verb);
+  parent.appendChild(verb);
+  // A real space, not a CSS gap: this text is read aloud as well as looked at,
+  // and "WroteI'll read only runner.py" is not a sentence.
+  parent.appendChild(document.createTextNode(' '));
+  var what = node('span', 'what');
+  if (d.code) {
+    var code = node('code', null, d.code);
+    what.appendChild(code);
+  } else {
+    what.textContent = d.what + (d.where ? ' in ' + d.where : '');
+  }
+  parent.appendChild(what);
+}
+
+function agentCard(a) {
+  var card = node('div', 'agent');
+  var head = node('header');
+  head.appendChild(node('span', 'who', a.name));
+  head.appendChild(node('span', 'chip', a.model || 'default model'));
+  var badge = node('span', 'state ' + a.state);
+  badge.appendChild(node('span', 'dot'));
+  badge.appendChild(node('span', null, a.state));
+  head.appendChild(badge);
+  head.appendChild(node('span', 'spacer'));
+  var figures = [];
+  if (a.tokens) { figures.push(shortTokens(a.tokens) + ' tokens'); }
+  if (a.duration_s !== null && a.duration_s !== undefined) { figures.push(a.duration_s + 's'); }
+  else if (a.started_at) { figures.push(Math.max(0, Math.round(Date.now() / 1000 - a.started_at)) + 's'); }
+  if (figures.length) { head.appendChild(node('span', 'figure', figures.join(' / '))); }
+  card.appendChild(head);
+
+  var now = node('div', 'now');
+  phrase(now, nowLine(a));
+  card.appendChild(now);
+
+  var steps = a.steps || [];
+  if (steps.length) {
+    var box = node('div', 'steps');
+    var open = !!state.openSteps[a.name];
+    var toggle = button((open ? 'Hide' : 'Show') + ' what it did  (' + steps.length + ' steps)',
+                        'quiet', function () {
+      state.openSteps[a.name] = !open;
+      render();
+    });
+    toggle.className = '';
+    box.appendChild(toggle);
+    if (open) {
+      var list = node('ol');
+      steps.forEach(function (s) {
+        var li = node('li', s.done ? '' : 'live');
+        phrase(li, describeStep(s));
+        list.appendChild(li);
+      });
+      box.appendChild(list);
+    }
+    card.appendChild(box);
+  }
+
+  if (a.state === 'done' && a.report) {
+    var text = typeof a.report === 'string' ? a.report : JSON.stringify(a.report, null, 1);
+    card.appendChild(node('div', 'answer', text));
+  }
+  if (a.state === 'failed') {
+    card.appendChild(node('div', 'answer error',
+                          a.error || ('it exited ' + (a.exit_code === null ? 'without a code' : a.exit_code))));
+  }
+
+  var foot = node('footer');
+  if (a.state === 'running' || a.state === 'starting') {
+    foot.appendChild(button('Stop', 'quiet', function () { stopOne(a.name); }));
+  }
+  if ((a.state === 'done' || a.state === 'failed') && a.thread_id) {
+    foot.appendChild(button('Ask it one more thing', 'quiet', function () {
+      el('box').value = 'followup ' + a.name + ': ';
+      el('box').focus();
+    }));
+  }
+  if (a.report_truncated) {
+    foot.appendChild(node('span', 'figure', 'the whole answer is in ' + a.report_path));
+  }
+  if (foot.childNodes.length) { card.appendChild(foot); }
+  return card;
+}
+
+var LANE = 20, BAR = 9, PAD_LEFT = 96, PAD_RIGHT = 84;
+
+function svgEl(name, attrs) {
+  var n = document.createElementNS('http://www.w3.org/2000/svg', name);
+  Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+  return n;
+}
+function titled(n, text) {
   var t = svgEl('title', {});
   t.textContent = text;
-  node.appendChild(t);
-  return node;
+  n.appendChild(t);
+  return n;
+}
+function hatchDefs() {
+  var defs = svgEl('defs', {});
+  var pat = svgEl('pattern', { id: 'hatch', width: 6, height: 6,
+                               patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
+  pat.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, class: 'c-hatch' }));
+  defs.appendChild(pat);
+  return defs;
 }
 
-var LANE = 22, BAR = 10, PAD_LEFT = 104, PAD_RIGHT = 92;
-
-function drawTokens(agents) {
-  var host = el('chart-tokens');
-  host.textContent = '';
+function tokensChart(agents, width) {
   var data = tokenBars(agents);
-  if (!data.rows.length) { return; }
-  var width = Math.max(360, host.clientWidth || 720);
-  var height = data.rows.length * LANE + 8;
-  var svg = svgEl('svg', { width: '100%', height: height,
-                           viewBox: '0 0 ' + width + ' ' + height,
+  var height = data.rows.length * LANE + 6;
+  var svg = svgEl('svg', { width: '100%', height: height, viewBox: '0 0 ' + width + ' ' + height,
                            role: 'img', preserveAspectRatio: 'none' });
-  svg.appendChild(titled(svgEl('g', {}), 'Tokens read by each agent of this run'));
+  svg.appendChild(hatchDefs());
   var plot = width - PAD_LEFT - PAD_RIGHT;
   data.rows.forEach(function (r, i) {
-    var y = i * LANE + 4;
-    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR, 'text-anchor': 'end',
-                                class: 'c-name' });
+    var y = i * LANE + 3;
+    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR / 2, 'text-anchor': 'end', class: 'c-name' });
     label.textContent = r.name;
     svg.appendChild(label);
-    svg.appendChild(svgEl('rect', { x: PAD_LEFT, y: y + 2, width: plot, height: BAR - 4,
-                                    rx: 2, class: 'c-track' }));
+    svg.appendChild(svgEl('rect', { x: PAD_LEFT, y: y + 2, width: plot, height: BAR - 4, rx: 2, class: 'c-track' }));
     if (r.reported) {
       var w = Math.max(2, plot * r.pct / 100);
-      var bar = svgEl('rect', { x: PAD_LEFT, y: y, width: w, height: BAR, rx: 4,
-                                class: 'c-bar' + (r.state === 'failed' ? ' bad' : '') });
-      svg.appendChild(titled(bar, r.name + ': ' + r.input + ' in, ' + r.output + ' out'));
-      var value = svgEl('text', { x: PAD_LEFT + w + 8, y: y + BAR, class: 'c-value' });
-      value.textContent = shortTokens({ input_tokens: r.input, output_tokens: r.output });
+      svg.appendChild(titled(svgEl('rect', { x: PAD_LEFT, y: y, width: w, height: BAR, rx: 4, class: 'c-bar' }),
+                             r.name + ': ' + r.input + ' in, ' + r.output + ' out'));
+      if (r.state === 'failed') {
+        svg.appendChild(svgEl('rect', { x: PAD_LEFT, y: y, width: w, height: BAR, rx: 4,
+                                        fill: 'url(#hatch)' }));
+      }
+      var value = svgEl('text', { x: PAD_LEFT + w + 7, y: y + BAR / 2, class: 'c-value' });
+      value.textContent = shortTokens({ input_tokens: r.input, output_tokens: r.output }) +
+                          (r.state === 'failed' ? ', failed' : '');
       svg.appendChild(value);
     } else {
-      var none = svgEl('text', { x: PAD_LEFT + 4, y: y + BAR, class: 'c-none' });
+      var none = svgEl('text', { x: PAD_LEFT + 4, y: y + BAR / 2, class: 'c-none' });
       none.textContent = 'none reported yet';
       svg.appendChild(none);
     }
   });
-  host.appendChild(svg);
-  el('tokens-note').textContent = data.any
-    ? 'In / out, per agent. Output is a few hundred tokens against tens of thousands read, '
-      + 'which is the shape of the work and not a drawing error.'
-    : 'No agent has reported usage yet.';
+  return svg;
 }
 
-function drawTimeline(agents) {
-  var host = el('chart-time');
-  host.textContent = '';
+function timelineChart(agents, width) {
   var data = timeline(agents, Date.now() / 1000);
-  if (!data.lanes.length) { return; }
-  var width = Math.max(360, host.clientWidth || 720);
-  var height = data.lanes.length * LANE + 26;
-  var svg = svgEl('svg', { width: '100%', height: height,
-                           viewBox: '0 0 ' + width + ' ' + height,
+  var height = data.lanes.length * LANE + 22;
+  var svg = svgEl('svg', { width: '100%', height: height, viewBox: '0 0 ' + width + ' ' + height,
                            role: 'img', preserveAspectRatio: 'none' });
-  svg.appendChild(titled(svgEl('g', {}), 'When each agent of this run ran'));
+  svg.appendChild(hatchDefs());
   var plot = width - PAD_LEFT - PAD_RIGHT;
   data.lanes.forEach(function (l, i) {
-    var y = i * LANE + 4;
-    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR, 'text-anchor': 'end',
-                                class: 'c-name' });
+    var y = i * LANE + 3;
+    var label = svgEl('text', { x: PAD_LEFT - 8, y: y + BAR / 2, 'text-anchor': 'end', class: 'c-name' });
     label.textContent = l.name;
     svg.appendChild(label);
     if (l.waitWidth > 0.4) {
-      var wait = svgEl('rect', { x: PAD_LEFT + plot * l.waitLeft / 100, y: y + 3,
-                                 width: Math.max(1, plot * l.waitWidth / 100),
-                                 height: BAR - 6, rx: 2, class: 'c-wait' });
-      svg.appendChild(titled(wait, l.name + ' waited for a free slot'));
+      svg.appendChild(titled(svgEl('rect', { x: PAD_LEFT + plot * l.waitLeft / 100, y: y + 2,
+                                             width: Math.max(1, plot * l.waitWidth / 100),
+                                             height: BAR - 4, rx: 2, class: 'c-wait' }),
+                             l.name + ' waited for a free slot'));
     }
     if (l.width > 0) {
-      var bar = svgEl('rect', { x: PAD_LEFT + plot * l.left / 100, y: y,
-                                width: Math.max(2, plot * l.width / 100), height: BAR,
-                                rx: 4, class: 'c-bar' + (l.state === 'failed' ? ' bad' : '') });
-      svg.appendChild(titled(bar, l.name + ': ' + (l.seconds === null ? 'running' : l.seconds + 's')));
-      var value = svgEl('text', { x: PAD_LEFT + plot * (l.left + l.width) / 100 + 8,
-                                  y: y + BAR, class: 'c-value' });
-      value.textContent = l.live ? 'running' : (l.seconds + 's');
+      var x = PAD_LEFT + plot * l.left / 100;
+      var w = Math.max(2, plot * l.width / 100);
+      svg.appendChild(titled(svgEl('rect', { x: x, y: y, width: w, height: BAR, rx: 4, class: 'c-bar' }),
+                             l.name + ': ' + (l.seconds === null ? 'running' : l.seconds + 's')));
+      if (l.state === 'failed') {
+        svg.appendChild(svgEl('rect', { x: x, y: y, width: w, height: BAR, rx: 4, fill: 'url(#hatch)' }));
+      }
+      var value = svgEl('text', { x: x + w + 7, y: y + BAR / 2, class: 'c-value' });
+      value.textContent = l.live ? 'running' : (l.seconds + 's' + (l.state === 'failed' ? ', failed' : ''));
       svg.appendChild(value);
     } else {
-      var none = svgEl('text', { x: PAD_LEFT + plot * l.waitLeft / 100 + 4, y: y + BAR,
-                                 class: 'c-none' });
+      var none = svgEl('text', { x: PAD_LEFT + plot * l.waitLeft / 100 + 4, y: y + BAR / 2, class: 'c-none' });
       none.textContent = 'not started';
       svg.appendChild(none);
     }
   });
-  var axis = svgEl('line', { x1: PAD_LEFT, x2: PAD_LEFT + plot,
-                             y1: height - 16, y2: height - 16, class: 'c-axis' });
-  svg.appendChild(axis);
+  svg.appendChild(svgEl('line', { x1: PAD_LEFT, x2: PAD_LEFT + plot, y1: height - 14,
+                                  y2: height - 14, class: 'c-axis' }));
   [0, 0.5, 1].forEach(function (f) {
-    var t = svgEl('text', { x: PAD_LEFT + plot * f, y: height - 4,
+    var t = svgEl('text', { x: PAD_LEFT + plot * f, y: height - 3,
                             'text-anchor': f === 0 ? 'start' : (f === 1 ? 'end' : 'middle'),
                             class: 'c-tick' });
     t.textContent = Math.round(data.span * f * 10) / 10 + 's';
     svg.appendChild(t);
   });
-  host.appendChild(svg);
-  el('time-note').textContent = 'From the moment the run was written. Grey is the wait for a '
-    + 'free slot; bars that line up ran at the same time.';
+  return svg;
 }
 
-function cell(row, text, cls) {
-  var td = document.createElement('td');
-  if (cls) { td.className = cls; }
-  td.textContent = text;
-  row.appendChild(td);
-  return td;
+function chartsBlock(agents) {
+  var wrap = node('div', 'charts');
+  var a = node('div', 'chart-card');
+  a.appendChild(node('h4', null, 'Tokens, per agent'));
+  var ah = node('div', 'chart');
+  ah.appendChild(tokensChart(agents, 420));
+  a.appendChild(ah);
+  a.appendChild(node('p', null, 'In / out. An agent that has reported nothing yet gets no bar.'));
+  wrap.appendChild(a);
+
+  var b = node('div', 'chart-card');
+  b.appendChild(node('h4', null, 'When they ran'));
+  var bh = node('div', 'chart');
+  bh.appendChild(timelineChart(agents, 420));
+  b.appendChild(bh);
+  b.appendChild(node('p', null, 'Grey is the wait for a free slot. Bars that line up ran at the same time.'));
+  wrap.appendChild(b);
+  return wrap;
 }
 
-function drawAgents(data) {
-  var body = el('agents');
-  body.textContent = '';
-  var counts = data.counts || {};
-  var total = data.agents.length;
-  var finished = (counts.done || 0) + (counts.failed || 0);
-  var parts = Object.keys(counts).sort().map(function (k) { return counts[k] + ' ' + k; });
-  el('tally').textContent = total
-    ? (total + (total === 1 ? ' agent: ' : ' agents: ') + parts.join(', ') +
-       (data.done ? ' - everything is in' : ' - still working'))
-    : 'no agents in this run';
-  el('bar').style.width = total ? Math.round(finished * 100 / total) + '%' : '0%';
-  el('no-agents').hidden = total > 0;
+function render() {
+  var stream = el('stream');
+  var stuck = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 80;
+  var inner = node('div', 'inner');
 
-  data.agents.forEach(function (a) {
-    var row = document.createElement('tr');
-    cell(row, a.name, 'name');
-    var st = document.createElement('td');
-    var badge = document.createElement('span');
-    badge.className = 'badge ' + a.state;
-    badge.textContent = a.state;
-    st.appendChild(badge);
-    row.appendChild(st);
-    cell(row, a.model || 'default', 'mono');
-    cell(row, shortTokens(a.tokens), 'num');
-    cell(row, timeOf(a), 'num');
+  // Built here, not fished out of the document with getElementById. The first
+  // version kept the empty state as a node in index.html and moved it in and
+  // out - and the line below wipes the stream, which took that node out of
+  // the document for good. Every render after the first one then threw on
+  // `null.hidden`, so the page froze on its first paint and a run that was
+  // already finished looked perfectly fine.
+  if (!state.stream.length && !state.agents.length) {
+    var empty = node('div', 'empty');
+    empty.appendChild(node('h2', null, 'Nobody is out yet.'));
+    var p = node('p');
+    p.appendChild(document.createTextNode('Type '));
+    p.appendChild(node('code', null, 'send reviewer: read src/ and name the three worst bugs'));
+    p.appendChild(document.createTextNode(' below. Each agent spends one turn of your ChatGPT '
+      + 'allowance, and nothing is sent until you confirm.'));
+    empty.appendChild(p);
+    inner.appendChild(empty);
+  }
 
-    var what = doingOf(a);
-    var td = document.createElement('td');
-    td.className = 'doing';
-    if (what.code) {
-      td.appendChild(document.createTextNode('$ '));
-      var code = document.createElement('code');
-      code.textContent = what.code;
-      td.appendChild(code);
-    } else {
-      var span = document.createElement('span');
-      span.className = what.bad ? '' : 'what';
-      span.textContent = what.text;
-      td.appendChild(span);
-    }
-    row.appendChild(td);
-
-    var act = document.createElement('td');
-    act.className = 'act';
-    if (a.state === 'done' || a.state === 'failed') {
-      act.appendChild(button('Report', 'link', function () { toggleReport(a.name); }));
-      if (a.thread_id) {
-        act.appendChild(button('Follow up', 'link', function () { askFollowUp(a.name); }));
+  state.stream.forEach(function (entry) {
+    var turn = node('div', 'turn');
+    if (entry.kind === 'you') {
+      turn.appendChild(node('div', 'you', entry.text));
+    } else if (entry.kind === 'note') {
+      var n = node('div', 'note' + (entry.bad ? ' bad' : ''));
+      n.appendChild(node('span', 'at', entry.at.toTimeString().slice(0, 8)));
+      n.appendChild(node('span', null, entry.text));
+      turn.appendChild(n);
+    } else if (entry.kind === 'confirm') {
+      var box = node('div', 'confirm');
+      box.appendChild(node('p', null, entry.text));
+      var buttons = node('div', 'buttons');
+      buttons.appendChild(button(entry.yes, 'primary', function () { confirmYes(entry); }));
+      buttons.appendChild(button('Cancel', '', function () { confirmNo(entry); }));
+      box.appendChild(buttons);
+      turn.appendChild(box);
+    } else if (entry.kind === 'run') {
+      var any = false;
+      entry.names.forEach(function (name) {
+        var a = state.byName[name];
+        if (!a) { return; }
+        any = true;
+        turn.appendChild(agentCard(a));
+      });
+      if (any && entry.names.length > 1) {
+        turn.appendChild(chartsBlock(entry.names.map(function (n) { return state.byName[n]; })
+                                                .filter(Boolean)));
       }
-    } else if (a.state === 'running' || a.state === 'starting') {
-      act.appendChild(button('Stop', 'danger', function () { stopOne(a.name); }));
     }
-    row.appendChild(act);
-    body.appendChild(row);
-
-    if (state.open[a.name]) {
-      var holder = document.createElement('tr');
-      var wide = document.createElement('td');
-      wide.colSpan = 7;
-      wide.style.padding = '0';
-      var pre = document.createElement('pre');
-      pre.className = 'report';
-      pre.textContent = state.open[a.name];
-      wide.appendChild(pre);
-      holder.appendChild(wide);
-      body.appendChild(holder);
-    }
+    inner.appendChild(turn);
   });
+
+  stream.textContent = '';
+  stream.appendChild(inner);
+  if (stuck) { stream.scrollTop = stream.scrollHeight; }
+
+  el('run-name').textContent = state.run || 'no run yet';
+  var counts = {};
+  state.agents.forEach(function (a) { counts[a.state] = (counts[a.state] || 0) + 1; });
+  el('run-tally').textContent = state.agents.length
+    ? Object.keys(counts).sort().map(function (k) { return counts[k] + ' ' + k; }).join(', ')
+    : '';
+  el('stop-all').hidden = !(counts.running || counts.starting);
+
+  var rail = el('runs');
+  if (rail.dataset.list !== state.runs.join(',') + '|' + state.run) {
+    rail.dataset.list = state.runs.join(',') + '|' + state.run;
+    rail.textContent = '';
+    state.runs.forEach(function (rid) {
+      var b = node('button', null, rid);
+      b.setAttribute('aria-current', rid === state.run ? 'true' : 'false');
+      b.addEventListener('click', function () { useRun(rid); });
+      rail.appendChild(b);
+    });
+  }
 }
 
-function button(label, cls, onClick) {
-  var b = document.createElement('button');
-  b.className = cls;
-  b.textContent = label;
-  b.addEventListener('click', onClick);
-  return b;
-}
-
-function drawRuns(data) {
-  var select = el('run');
-  if (select.dataset.runs === data.runs.join(',') && select.value === data.run_id) { return; }
-  select.dataset.runs = data.runs.join(',');
-  select.textContent = '';
-  (data.runs.length ? data.runs : (data.run_id ? [data.run_id] : [])).forEach(function (rid) {
-    var opt = document.createElement('option');
-    opt.value = rid;
-    opt.textContent = rid;
-    if (rid === data.run_id) { opt.selected = true; }
-    select.appendChild(opt);
-  });
-}
-
-/* -------------------------------------------------------------- actions */
+/* ------------------------------------------------------------ actions */
 
 function poll() {
-  var want = el('run').value || '';
+  var want = state.run || '';
   return api('/api/state' + (want ? '?run=' + encodeURIComponent(want) : ''))
     .then(function (data) {
-      state.failedPolls = 0;
+      state.failed = 0;
+      var firstLook = state.run === null;
       state.run = data.run_id;
+      state.runs = data.runs;
       state.agents = data.agents;
+      state.byName = {};
+      data.agents.forEach(function (a) { state.byName[a.name] = a; });
       el('version').textContent = data.version;
-      drawRuns(data);
-      drawAgents(data);
-      drawTokens(data.agents);
-      drawTimeline(data.agents);
+      if (firstLook && data.agents.length) {
+        state.stream.push({ kind: 'run', run: data.run_id,
+                            names: data.agents.map(function (a) { return a.name; }) });
+      } else {
+        adopt(data.agents);
+      }
+      render();
     })
     .catch(function (err) {
-      state.failedPolls += 1;
-      if (state.failedPolls === 1 || state.failedPolls % 20 === 0) {
-        say('cannot read the run: ' + err.message, true);
-      }
+      state.failed += 1;
+      if (state.failed === 1) { say('cannot read the run: ' + err.message, true); }
     });
 }
 
-function toggleReport(name) {
-  if (state.open[name]) {
-    delete state.open[name];
-    poll();
-    return;
+/* An agent that appeared without this page asking - a follow-up turn, or
+ * another window's dispatch - still belongs on screen. */
+function adopt(agents) {
+  var shown = {};
+  state.stream.forEach(function (e) {
+    if (e.kind === 'run') { e.names.forEach(function (n) { shown[n] = true; }); }
+  });
+  var fresh = agents.filter(function (a) { return !shown[a.name]; })
+                    .map(function (a) { return a.name; });
+  if (fresh.length) {
+    state.stream.push({ kind: 'run', run: state.run, names: fresh });
   }
-  api('/api/report?name=' + encodeURIComponent(name) +
-      (state.run ? '&run=' + encodeURIComponent(state.run) : ''), { text: true })
-    .then(function (text) {
-      state.open[name] = text || '(the report is empty)';
-      poll();
-    })
-    .catch(function (err) { say(name + ': ' + err.message, true); });
+}
+
+function useRun(rid) {
+  state.run = rid;
+  state.stream = [];
+  state.openSteps = {};
+  api('/api/state?run=' + encodeURIComponent(rid)).then(function (data) {
+    state.agents = data.agents;
+    state.byName = {};
+    data.agents.forEach(function (a) { state.byName[a.name] = a; });
+    state.runs = data.runs;
+    state.stream.push({ kind: 'run', run: rid,
+                        names: data.agents.map(function (a) { return a.name; }) });
+    render();
+  }).catch(function (err) { say(err.message, true); });
 }
 
 function stopOne(name) {
   api('/api/stop', { method: 'POST', body: { run_id: state.run, name: name } })
     .then(function (res) {
       if (res.stopped.length) {
-        say('signalled ' + res.stopped.join(', ') + '; what it spent is not refunded');
+        say('stopped ' + res.stopped.join(', ') + '. What it spent is not refunded.');
       }
-      (res.left || []).forEach(function (x) { say(x.name + ' not stopped: ' + x.why, true); });
+      (res.left || []).forEach(function (x) { say(x.name + ' was not stopped: ' + x.why, true); });
       poll();
     })
     .catch(function (err) { say('stop: ' + err.message, true); });
 }
 
-function askFollowUp(name) {
-  var prompt = window.prompt('One more turn for ' + name +
-    '. It keeps everything it already read.\n\nThis spends one turn of your allowance.');
-  if (!prompt || !prompt.trim()) { return; }
-  api('/api/followup', { method: 'POST',
-                         body: { run_id: state.run, name: name, prompt: prompt } })
-    .then(function (res) {
-      say('resumed ' + name + ' as ' + res.name + ' on thread ' + res.thread_id);
-      say('a resumed turn carries no sandbox flag: codex exec resume accepts none');
-      poll();
-    })
-    .catch(function (err) { say('follow up: ' + err.message, true); });
-}
-
-function jobFromForm() {
-  var name = el('name').value.trim();
-  var prompt = el('prompt').value;
-  if (!name) { throw new Error('give it a name'); }
-  if (!prompt.trim()) { throw new Error('give it a brief'); }
-  var job = { name: name, prompt: prompt };
-  if (el('cwd').value.trim()) { job.cwd = el('cwd').value.trim(); }
-  if (el('writable').checked) { job.writable = true; }
-  if (el('worktree').checked) { job.worktree = true; }
-  return job;
-}
-
-function body(dry) {
-  var out = { jobs: [jobFromForm()] };
-  var model = el('model').value.trim();
-  if (model) { out.model = model; }
-  var parallel = parseInt(el('parallel').value, 10);
-  if (parallel > 0) { out.max_parallel = parallel; }
-  if (dry) { out.dry_run = true; }
-  return out;
-}
-
-function dryRun() {
-  var payload;
-  try { payload = body(true); } catch (err) { say(err.message, true); return; }
-  api('/api/send', { method: 'POST', body: payload })
-    .then(function (res) {
-      var out = el('dry-out');
-      out.hidden = false;
-      out.textContent = res.agents.map(function (a) {
-        return a.name + '  ' + a.mode + '\n  ' + a.argv.join(' ') + '\n  in ' + a.cwd;
-      }).join('\n\n') + '\n\nNothing started, nothing spent.';
-    })
-    .catch(function (err) { say('dry run: ' + err.message, true); });
-}
-
-/* A send is two clicks, never one: the first only asks. */
-function askSend() {
-  var payload;
-  try { payload = body(false); } catch (err) { say(err.message, true); return; }
-  state.pending = payload;
-  el('confirm-what').textContent = 'Send ' + payload.jobs[0].name + ' on ' +
-    (payload.model || "codex's default model") + '?';
-  el('confirm-row').hidden = false;
-  el('send').disabled = true;
-  el('confirm').focus();
-}
-
-function cancelSend() {
-  state.pending = null;
-  el('confirm-row').hidden = true;
-  el('send').disabled = false;
-  say('not sent');
-}
-
-function reallySend() {
-  var payload = state.pending;
-  if (!payload) { return; }
-  state.pending = null;
-  el('confirm-row').hidden = true;
-  el('send').disabled = false;
-  api('/api/send', { method: 'POST', body: payload })
-    .then(function (res) {
-      say('sent ' + payload.jobs[0].name + ' on run ' + res.run_id +
-          ' (' + res.launched + ' started, ' + res.queued + ' queued)');
-      if (!res.launched) { say('nothing started; the run is at ' + res.run_dir, true); }
-      el('prompt').value = '';
-      el('run').dataset.runs = '';
-      el('run').value = res.run_id;
-      state.run = res.run_id;
-      showTab('agents');
-      poll();
-    })
-    .catch(function (err) { say('send: ' + err.message, true); });
-}
-
-function showTab(which) {
-  ['agents', 'send', 'setup'].forEach(function (name) {
-    el('tab-' + name).hidden = name !== which;
-  });
-  Array.prototype.forEach.call(document.querySelectorAll('[role=tab]'), function (b) {
-    b.setAttribute('aria-selected', b.dataset.tab === which ? 'true' : 'false');
-  });
-  if (which === 'setup') {
-    api('/api/setup').then(function (s) {
-      el('setup-out').textContent =
-        'codex       : ' + (s.version || '(not found)') + '  ' + (s.codex || '') + '\n' +
-        'signed in as: ' + (s.auth_mode || '(not signed in)') + '\n' +
-        'state       : ' + s.home + ' (' + s.runs + ' runs kept)\n' +
-        'ready       : ' + (s.ready ? 'yes' : 'no') +
-        (s.warnings && s.warnings.length ? '\n\n' + s.warnings.join('\n\n') : '');
-    }).catch(function (err) { el('setup-out').textContent = err.message; });
+function confirmYes(entry) {
+  entry.done = true;
+  state.stream = state.stream.filter(function (e) { return e !== entry; });
+  var payload = entry.payload;
+  if (entry.what === 'send') {
+    api('/api/send', { method: 'POST', body: payload })
+      .then(function (res) {
+        state.run = res.run_id;
+        state.stream.push({ kind: 'run', run: res.run_id,
+                            names: payload.jobs.map(function (j) { return j.name; }) });
+        say('sent ' + payload.jobs[0].name + ' on run ' + res.run_id +
+            (res.queued ? ' (' + res.queued + ' queued behind it)' : ''));
+        if (!res.launched) { say('nothing started; the run directory is ' + res.run_dir, true); }
+        poll();
+      })
+      .catch(function (err) { say('send: ' + err.message, true); render(); });
+  } else {
+    api('/api/followup', { method: 'POST', body: payload })
+      .then(function (res) {
+        say('resumed ' + payload.name + ' as ' + res.name + ' on its own thread. ' +
+            'A resumed turn carries no sandbox flag.');
+        poll();
+      })
+      .catch(function (err) { say('follow up: ' + err.message, true); render(); });
   }
+  render();
+}
+
+function confirmNo(entry) {
+  state.stream = state.stream.filter(function (e) { return e !== entry; });
+  say('not sent, nothing spent');
+}
+
+var HELP = [
+  'send NAME: the brief      start one agent (it asks you first)',
+  'followup NAME: ask this   one more turn on an agent that finished (asks first)',
+  'stop [NAME]               signal what is still running',
+  'collect                   look again now, and start anything queued',
+  'report NAME               put that agent’s whole answer in the stream',
+  'runs / use RUN_ID         the runs on this machine, and which one to watch',
+  'model NAME | default      the model the next send asks for',
+  'help                      this'
+];
+
+function run(cmd, typed) {
+  if (cmd.error) { say(cmd.error, true); return; }
+  if (!cmd.verb) { return; }
+  if (cmd.verb === 'help') { HELP.forEach(function (l) { say(l); }); return; }
+  if (cmd.verb === 'collect') { poll().then(function () { say('looked again; anything queued has started'); }); return; }
+  if (cmd.verb === 'runs') {
+    if (!state.runs.length) { say('no runs yet'); return; }
+    state.runs.slice(0, 8).forEach(function (r) { say(r + (r === state.run ? '   <- watching' : '')); });
+    return;
+  }
+  if (cmd.verb === 'use') { useRun(cmd.run); return; }
+  if (cmd.verb === 'model') {
+    state.model = cmd.model;
+    say('the next send will ask for ' + (cmd.model || "codex's own default"));
+    return;
+  }
+  if (cmd.verb === 'stop') { stopOne(cmd.name); return; }
+  if (cmd.verb === 'report') {
+    api('/api/report?name=' + encodeURIComponent(cmd.name) +
+        (state.run ? '&run=' + encodeURIComponent(state.run) : ''), { text: true })
+      .then(function (text) { say(text || '(the report is empty)'); })
+      .catch(function (err) { say(cmd.name + ': ' + err.message, true); });
+    return;
+  }
+  if (cmd.verb === 'send') {
+    var job = { name: cmd.name, prompt: cmd.prompt };
+    var payload = { jobs: [job] };
+    if (state.model) { payload.model = state.model; }
+    state.stream.push({ kind: 'confirm', what: 'send', payload: payload, yes: 'Yes, send it',
+                        text: 'Send ' + cmd.name + ' on ' + (state.model || "codex's default model") +
+                              '? That spends one turn of your ChatGPT allowance, and a model your ' +
+                              'plan does not cover fails the agent after it starts.' });
+    render();
+    return;
+  }
+  if (cmd.verb === 'followup') {
+    var body = { run_id: state.run, name: cmd.name, prompt: cmd.prompt };
+    if (state.model) { body.model = state.model; }
+    state.stream.push({ kind: 'confirm', what: 'followup', payload: body, yes: 'Yes, ask it',
+                        text: 'Give ' + cmd.name + ' one more turn? It keeps everything it already ' +
+                              'read, and it spends one more turn of your allowance.' });
+    render();
+  }
+}
+
+function submit() {
+  var box = el('box');
+  var text = box.value;
+  if (!text.trim()) { return; }
+  box.value = '';
+  box.style.height = 'auto';
+  state.stream.push({ kind: 'you', text: text.trim() });
+  run(parseLine(text), text);
+  render();
 }
 
 function start() {
   if (!TOKEN) {
-    say('this page was opened without the token from the link the server printed; ' +
-        'nothing can be read or sent', true);
+    state.stream.push({ kind: 'note', bad: true, at: new Date(),
+                        text: 'This page was opened without the token from the link the server '
+                              + 'printed, so it cannot read anything. Open the link again from '
+                              + 'the terminal where you ran field-agent serve.' });
+    render();
     return;
   }
-  el('refresh').addEventListener('click', function () { poll(); });
-  el('run').addEventListener('change', function () { state.open = {}; poll(); });
-  el('send').addEventListener('click', askSend);
-  el('confirm').addEventListener('click', reallySend);
-  el('cancel').addEventListener('click', cancelSend);
-  el('dry').addEventListener('click', dryRun);
-  Array.prototype.forEach.call(document.querySelectorAll('[role=tab]'), function (b) {
-    b.addEventListener('click', function () { showTab(b.dataset.tab); });
+  var box = el('box');
+  box.addEventListener('input', function () {
+    box.style.height = 'auto';
+    box.style.height = Math.min(180, box.scrollHeight) + 'px';
   });
+  box.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+  });
+  el('go').addEventListener('click', submit);
+  el('new-run').addEventListener('click', function () {
+    state.stream = [];
+    state.openSteps = {};
+    say('ready. The next send starts a new run.');
+    el('box').focus();
+  });
+  el('stop-all').addEventListener('click', function () { stopOne(null); });
   poll();
-  state.timer = setInterval(poll, 1500);
+  state.timer = setInterval(poll, POLL_MS);
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-  // For the suite: the geometry above is arithmetic, and arithmetic can be
-  // checked without a browser.
-  module.exports = { tokenBars: tokenBars, timeline: timeline,
-                     shortTokens: shortTokens, doingOf: doingOf };
-}
-if (typeof document !== 'undefined') {
-  start();
-}
+if (typeof document !== 'undefined') { start(); }

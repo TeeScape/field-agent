@@ -1927,10 +1927,6 @@ console.log(JSON.stringify({
   tokens_k: app.shortTokens({input_tokens: 45759, output_tokens: 95}),
   tokens_m: app.shortTokens({input_tokens: 2500000, output_tokens: 0}),
   tokens_none: app.shortTokens(null),
-  doing_cmd: app.doingOf({state: "running",
-    activity: {kind: "command_execution...", text: "cat x.py"}}),
-  doing_failed: app.doingOf({state: "failed", error: "model not supported"}),
-  doing_queued: app.doingOf({state: "queued"}),
   empty: app.timeline([], now).lanes.length
 }));')
   jhas "the tokens are ranked, biggest first"  "$r" "d['order'][:3]==['alpha','charlie','bravo']"
@@ -1952,15 +1948,193 @@ console.log(JSON.stringify({
   jhas "and thousands are shortened"           "$r" "d['tokens_k']=='45.8k/95'"
   jhas "and millions too"                      "$r" "d['tokens_m']=='2.5M/0'"
   jhas "no usage reads as no usage"            "$r" "d['tokens_none']=='-/-'"
-  jhas "the page says what the terminal says"  "$r" "d['doing_cmd']['code']=='cat x.py'"
-  jhas "a failure says why on the row"         "$r" "d['doing_failed']['text']=='model not supported'"
-  jhas "and a queued agent says what it waits for" "$r" "'free slot' in d['doing_queued']['text']"
   jhas "an empty run draws nothing"            "$r" "d['empty']==0"
 else
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do
+  for _ in $(seq 1 20); do
     ok "chart arithmetic (skipped: no node on this machine)"
   done
 fi
+
+# What the application says about an agent, which is the part a person reads.
+echo "the steps an agent took, and what they are called"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys
+root = os.environ["ROOT"]
+spec = importlib.util.spec_from_file_location("runner", os.path.join(root, "mcp", "runner.py"))
+runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
+
+# The block is run from $WORK; WORK itself is not exported, and reading it
+# from the environment is how the first version of this produced no output at
+# all and eight checks read "BADJSON" instead of a result.
+work = os.path.join(os.getcwd(), "stepjob")
+os.makedirs(work, exist_ok=True)
+lines = [
+    {"type": "thread.started", "thread_id": "01t"},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "I will look."}},
+    # started then completed is ONE piece of work, not two
+    {"type": "item.started", "item": {"id": "i1", "type": "command_execution",
+                                      "command": "/bin/zsh -lc 'cat src/x.py'", "status": "in_progress"}},
+    {"type": "item.completed", "item": {"id": "i1", "type": "command_execution",
+                                        "command": "/bin/zsh -lc 'cat src/x.py'", "status": "completed"}},
+    {"type": "item.started", "item": {"id": "i2", "type": "command_execution",
+                                      "command": "/bin/zsh -lc 'grep -rn needle src'",
+                                      "status": "in_progress"}},
+]
+with open(os.path.join(work, "events.jsonl"), "w") as fh:
+    for line in lines:
+        fh.write(json.dumps(line) + "\n")
+ev = runner.read_events(os.path.join(work, "events.jsonl"))
+out = {"count": len(ev["steps"]),
+       "kinds": [s["kind"] for s in ev["steps"]],
+       "done": [s["done"] for s in ev["steps"]],
+       "texts": [s["text"] for s in ev["steps"]],
+       "last_is_activity": ev["activity"]["text"] == ev["steps"][-1]["text"]}
+
+# A long turn must not send hundreds of items into whatever is watching.
+with open(os.path.join(work, "events.jsonl"), "w") as fh:
+    for i in range(runner.MAX_STEPS * 3):
+        fh.write(json.dumps({"type": "item.completed",
+                             "item": {"id": "x%d" % i, "type": "agent_message",
+                                      "text": "step %d" % i}}) + "\n")
+long = runner.read_events(os.path.join(work, "events.jsonl"))
+out["capped"] = len(long["steps"])
+out["cap_keeps_the_end"] = long["steps"][-1]["text"] == "step %d" % (runner.MAX_STEPS * 3 - 1)
+print(json.dumps(out))
+EOF
+)
+jhas "one entry per piece of work"        "$r" "d['count']==3"
+jhas "not one per event"                  "$r" "d['kinds'][1]=='command_execution'"
+jhas "a finished step says it finished"   "$r" "d['done'][:2]==[True,True]"
+jhas "and one still going says that"      "$r" "d['done'][2] is False"
+jhas "the login shell is gone from it"    "$r" "d['texts'][1]=='cat src/x.py'"
+jhas "the last step is what it is doing"  "$r" "d['last_is_activity'] is True"
+jhas "a long turn is capped"              "$r" "d['capped']==60"
+jhas "and it is the end that is kept"     "$r" "d['cap_keeps_the_end'] is True"
+
+echo "the application's own words"
+if command -v node >/dev/null 2>&1; then
+  r=$(node -e '
+var app = require(process.env.ROOT + "/web/app.js");
+function step(kind, text, done) { return {kind: kind, text: text, done: done !== false}; }
+var d = {};
+["cat README.md", "head -n 20 a.py", "sed -n 1,40p b.py"].forEach(function (c, i) {
+  d["read" + i] = app.describeStep(step("command_execution", c));
+});
+d.search = app.describeStep(step("command_execution", "grep -rn needle src/"));
+d.look = app.describeStep(step("command_execution", "ls -la web"));
+d.git = app.describeStep(step("command_execution", "git log --oneline -5"));
+d.other = app.describeStep(step("command_execution", "python3 -m pytest -q"));
+d.wrote = app.describeStep(step("agent_message", "the answer"));
+d.writing = app.describeStep(step("agent_message", "half an answer", false));
+d.thinking = app.describeStep(step("reasoning", "weighing it up"));
+d.edited = app.describeStep(step("file_change", "a.py, b.py"));
+d.websearch = app.describeStep(step("web_search", "codex exec resume"));
+d.unknown = app.describeStep(step("something_new", "hello"));
+d.nothing = app.describeStep(null);
+d.now_queued = app.nowLine({state: "queued"});
+d.now_starting = app.nowLine({state: "starting"});
+d.now_failed = app.nowLine({state: "failed", error: "the model is not supported"});
+d.now_done = app.nowLine({state: "done"});
+d.now_fresh = app.nowLine({state: "running", steps: []});
+d.now_working = app.nowLine({state: "running", steps: [step("command_execution", "cat x.py")]});
+d.cmd_send = app.parseLine("send reviewer: read src/ and say what is wrong");
+d.cmd_send_nocolon = app.parseLine("send reviewer read src/ and say what is wrong");
+d.cmd_slash = app.parseLine("/help");
+d.cmd_follow = app.parseLine("followup reviewer: and now what");
+d.cmd_resume = app.parseLine("resume reviewer: and now what");
+d.cmd_stop_all = app.parseLine("stop");
+d.cmd_stop_one = app.parseLine("stop alpha");
+d.cmd_model = app.parseLine("model gpt-6.2-astra");
+d.cmd_default = app.parseLine("model default");
+d.cmd_use = app.parseLine("use 20261202-000000-abcdef");
+d.cmd_empty = app.parseLine("   ");
+d.cmd_bare = app.parseLine("please read the readme for me");
+d.cmd_half = app.parseLine("send reviewer");
+console.log(JSON.stringify(d));')
+  jhas "cat is reading a file"            "$r" "d['read0']=={'verb':'Reading','what':'README.md'}"
+  jhas "so is head"                       "$r" "d['read1']['verb']=='Reading' and d['read1']['what']=='a.py'"
+  jhas "and sed"                          "$r" "d['read2']['what']=='b.py'"
+  jhas "grep is a search, with its term"  "$r" "d['search']['verb']=='Searching for' and d['search']['what']=='needle'"
+  jhas "and it says where it looked"      "$r" "d['search']['where']=='src/'"
+  jhas "ls is looking around"             "$r" "d['look']['verb']=='Looking around'"
+  jhas "git says it is git"               "$r" "d['git']['verb']=='Running git'"
+  jhas "anything else is shown verbatim"  "$r" "d['other']['code']=='python3 -m pytest -q'"
+  jhas "a finished message was written"   "$r" "d['wrote']['verb']=='Wrote'"
+  jhas "an unfinished one is being written" "$r" "d['writing']['verb']=='Writing'"
+  jhas "reasoning is thinking"            "$r" "d['thinking']['verb']=='Thinking'"
+  jhas "a file change is an edit"         "$r" "d['edited']['verb']=='Edited'"
+  jhas "a web search says so"             "$r" "d['websearch']['verb']=='Searched the web for'"
+  jhas "a kind nobody has seen still reads" "$r" "d['unknown']['verb']=='something_new' and d['unknown']['what']=='hello'"
+  jhas "and no step at all does not throw" "$r" "d['nothing']['verb']=='Working'"
+  jhas "a queued agent waits for a slot"  "$r" "'free slot' in d['now_queued']['what']"
+  jhas "a starting one says codex is coming up" "$r" "'coming up' in d['now_starting']['what']"
+  jhas "a failed one gives the reason"    "$r" "d['now_failed']['what']=='the model is not supported'"
+  jhas "a finished one points at the answer" "$r" "d['now_done']['verb']=='Finished'"
+  jhas "one with no steps yet is reading its brief" "$r" "d['now_fresh']['what']=='its brief'"
+  jhas "and one at work says what work"   "$r" "d['now_working']['what']=='x.py'"
+  jhas "send takes a name and a brief"    "$r" "d['cmd_send']['name']=='reviewer' and d['cmd_send']['prompt']=='read src/ and say what is wrong'"
+  jhas "the colon is optional"            "$r" "d['cmd_send_nocolon']==d['cmd_send']"
+  jhas "a slash in front is allowed"      "$r" "d['cmd_slash']['verb']=='help'"
+  jhas "followup and resume are one verb" "$r" "d['cmd_follow']==d['cmd_resume'] and d['cmd_follow']['verb']=='followup'"
+  jhas "stop with no name means all"      "$r" "d['cmd_stop_all']['name'] is None"
+  jhas "stop with one means that one"     "$r" "d['cmd_stop_one']['name']=='alpha'"
+  jhas "model takes a name"               "$r" "d['cmd_model']['model']=='gpt-6.2-astra'"
+  jhas "and default means none"           "$r" "d['cmd_default']['model'] is None"
+  jhas "use takes a run id"               "$r" "d['cmd_use']['run']=='20261202-000000-abcdef'"
+  jhas "an empty line asks for nothing"   "$r" "d['cmd_empty']['verb'] is None and 'error' not in d['cmd_empty']"
+  jhas "prose is not a command"           "$r" "d['cmd_bare']['verb'] is None and 'please' in d['cmd_bare']['error']"
+  jhas "and it says nothing was spent"    "$r" "'nothing was spent' in d['cmd_bare']['error']"
+  jhas "send without a brief is refused"  "$r" "d['cmd_half']['verb'] is None and 'needs a name' in d['cmd_half']['error']"
+else
+  for _ in $(seq 1 34); do ok "the application words (skipped: no node)"; done
+fi
+
+echo "the steps reach the page"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, sys, threading, time
+try:
+    from urllib.request import Request, urlopen
+except ImportError:
+    from urllib2 import Request, urlopen
+root = os.environ["ROOT"]
+sys.path.insert(0, os.path.join(root, "mcp"))
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+fa = load("fa", os.path.join(root, "mcp", "field-agent-server.py"))
+web = load("web", os.path.join(root, "mcp", "web.py"))
+httpd, url, token = web.build(fa, 0)
+base = "http://127.0.0.1:%d" % httpd.server_address[1]
+t = threading.Thread(target=httpd.serve_forever); t.daemon = True; t.start()
+def call(path, body=None):
+    req = Request(base + path)
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+        req.data = json.dumps(body).encode("utf-8")
+    req.add_header("X-Field-Agent-Token", token)
+    return json.loads(urlopen(req, timeout=20).read().decode("utf-8"))
+sent = call("/api/send", {"jobs": [{"name": "stepper", "prompt": "look"}]})
+for _ in range(60):
+    st = call("/api/state?run=" + sent["run_id"])
+    if st["done"]:
+        break
+    time.sleep(0.5)
+agent = st["agents"][0]
+httpd.shutdown(); httpd.server_close()
+print(json.dumps({"has_steps": isinstance(agent.get("steps"), list),
+                  "any": len(agent.get("steps") or []),
+                  "kinds": [s["kind"] for s in (agent.get("steps") or [])],
+                  "has_timestamps": all(agent.get(k) for k in ("queued_at", "started_at", "ended_at"))}))
+EOF
+)
+jhas "an agent carries its steps to the page" "$r" "d['has_steps'] is True"
+jhas "and there is something in them"         "$r" "d['any']>=1"
+jhas "with the kinds the page knows"          "$r" "'agent_message' in d['kinds']"
+jhas "and the times the charts need"          "$r" "d['has_timestamps'] is True"
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
