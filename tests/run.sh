@@ -1724,6 +1724,153 @@ jhas "ctrl-c leaves without an error"    "$r" "d['status']==0"
 jhas "and says once what became of the run" "$r" "d['said_summary'] is True"
 jhas "not that too, which contradicts it"   "$r" "d['said_interrupted'] is False"
 
+# The browser front end. It is the one part of field-agent that opens a
+# socket, and what is on the other side of a socket can spend money, so the
+# security claims in its docstring are tested here rather than asserted there.
+echo "the page, and the socket under it"
+r=$(cd "$WORK" && env FIELD_AGENT_HOME="$CLIHOME" CODEX_HOME="$CODEXHOME" \
+  FIELD_AGENT_CODEX_BIN="$FAKE" python3 - <<'EOF' 2>/dev/null
+import importlib.util, json, os, socket, sys, threading
+try:
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+except ImportError:
+    from urllib2 import Request, urlopen, HTTPError
+root = os.environ["ROOT"]
+sys.path.insert(0, os.path.join(root, "mcp"))
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+fa = load("fa", os.path.join(root, "mcp", "field-agent-server.py"))
+web = load("web", os.path.join(root, "mcp", "web.py"))
+
+httpd, url, token = web.build(fa, 0)
+base = "http://127.0.0.1:%d" % httpd.server_address[1]
+thread = threading.Thread(target=httpd.serve_forever)
+thread.daemon = True
+thread.start()
+
+def call(path, method="GET", token_value=None, origin=None, body=None, ctype=None):
+    req = Request(base + path)
+    req.get_method = lambda: method
+    if token_value:
+        req.add_header("X-Field-Agent-Token", token_value)
+    if origin:
+        req.add_header("Origin", origin)
+    if body is not None:
+        req.add_header("Content-Type", ctype or "application/json")
+        req.data = body.encode("utf-8")
+    try:
+        res = urlopen(req, timeout=20)
+        return res.getcode(), res.read().decode("utf-8", "replace"), dict(res.headers)
+    except HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace"), dict(exc.headers)
+
+out = {}
+out["url_has_token"] = token in url
+out["url_is_loopback"] = url.startswith("http://127.0.0.1:")
+out["token_len"] = len(token)
+# Two servers in one process must not share a token.
+httpd2, url2, token2 = web.build(fa, 0)
+httpd2.server_close()
+out["tokens_differ"] = token != token2
+
+out["no_token"] = call("/api/state")[0]
+out["wrong_token"] = call("/api/state", token_value="nope")[0]
+out["token_in_query"] = call("/api/state?t=" + token)[0]
+code, raw, headers = call("/api/state", token_value=token)
+out["with_token"] = code
+out["cors_header"] = any(k.lower() == "access-control-allow-origin" for k in headers)
+state = json.loads(raw)
+out["state_keys"] = sorted(state.keys())
+out["foreign_origin"] = call("/api/state", token_value=token, origin="https://evil.example")[0]
+out["own_origin"] = call("/api/state", token_value=token, origin=base)[0]
+out["preflight"] = call("/api/send", method="OPTIONS", origin="https://evil.example")[0]
+# A cross-site form POST is the shape that needs no preflight at all, which is
+# exactly why the token may not be accepted from a form field.
+out["form_post"] = call("/api/send", method="POST",
+                        body="jobs=[]", ctype="application/x-www-form-urlencoded")[0]
+out["traversal"] = call("/../../../../etc/passwd")[0]
+out["unknown_api"] = call("/api/nope", token_value=token)[0]
+
+code, page, headers = call("/")
+out["page"] = code
+out["page_is_html"] = "<title>field-agent</title>" in page
+out["page_csp"] = headers.get("Content-Security-Policy", "")
+out["page_no_token_needed"] = code == 200          # the page, not the data
+out["js_type"] = call("/app.js")[2].get("Content-Type", "")
+out["css_type"] = call("/app.css")[2].get("Content-Type", "")
+
+# A dry send goes all the way through the API and starts nothing.
+code, raw, _ = call("/api/send", method="POST", token_value=token, body=json.dumps(
+    {"jobs": [{"name": "fromweb", "prompt": "look"}], "dry_run": True}))
+out["dry_code"] = code
+dry = json.loads(raw)
+out["dry_run"] = dry.get("dry_run")
+out["dry_argv_has_binary"] = os.environ["FAKE"] in " ".join(dry["agents"][0]["argv"])
+out["dry_started_nothing"] = all(a.get("state") is None for a in dry["agents"])
+
+# ...and a real one does start, which is the only way to know the rest works.
+code, raw, _ = call("/api/send", method="POST", token_value=token, body=json.dumps(
+    {"jobs": [{"name": "webreal", "prompt": "look"}], "model": "gpt-6.2-astra"}))
+out["real_code"] = code
+sent = json.loads(raw)
+out["real_launched"] = sent["launched"]
+import time
+for _ in range(60):
+    code, raw, _ = call("/api/state?run=" + sent["run_id"], token_value=token)
+    st = json.loads(raw)
+    if st["done"]:
+        break
+    time.sleep(0.5)
+out["real_done"] = st["done"]
+out["real_states"] = sorted(a["state"] for a in st["agents"])
+out["real_model"] = st["agents"][0].get("model")
+code, report, _ = call("/api/report?name=webreal&run=" + sent["run_id"], token_value=token)
+out["report_code"] = code
+out["report_text"] = report.strip()[:40]
+out["report_unknown"] = call("/api/report?name=ghost&run=" + sent["run_id"], token_value=token)[0]
+out["stop_unknown"] = call("/api/stop", method="POST", token_value=token,
+                           body=json.dumps({"run_id": sent["run_id"], "name": "ghost"}))[0]
+out["bad_body"] = call("/api/send", method="POST", token_value=token, body="not json")[0]
+out["no_jobs"] = call("/api/send", method="POST", token_value=token, body="{}")[0]
+
+httpd.shutdown(); httpd.server_close()
+print(json.dumps(out))
+EOF
+)
+jhas "the link carries the token"            "$r" "d['url_has_token'] is True"
+jhas "and points at loopback, not a host"    "$r" "d['url_is_loopback'] is True"
+jhas "the token is long enough to be one"    "$r" "d['token_len']>=32"
+jhas "a second server gets a different one"  "$r" "d['tokens_differ'] is True"
+jhas "no token, no data"                     "$r" "d['no_token']==403"
+jhas "nor the wrong one"                     "$r" "d['wrong_token']==403"
+jhas "nor the right one in the query string" "$r" "d['token_in_query']==403"
+jhas "with the token in the header, data"    "$r" "d['with_token']==200"
+jhas "and never a CORS header on it"         "$r" "d['cors_header'] is False"
+jhas "the state is the shape the page reads" "$r" "d['state_keys']==['agents','counts','done','home','run_id','runs','version']"
+jhas "another site's Origin is refused"      "$r" "d['foreign_origin']==403"
+jhas "its own is not"                        "$r" "d['own_origin']==200"
+jhas "a preflight gets no permission"        "$r" "d['preflight']==403"
+jhas "a cross-site form POST gets nowhere"   "$r" "d['form_post']==403"
+jhas "there is no path to traverse"          "$r" "d['traversal']==404"
+jhas "an endpoint that is not there is 404"  "$r" "d['unknown_api']==404"
+jhas "the page itself is served"             "$r" "d['page']==200 and d['page_is_html'] is True"
+jhas "with a policy that allows no origin"   "$r" "\"default-src 'none'\" in d['page_csp']"
+jhas "the script is served as a script"      "$r" "'javascript' in d['js_type']"
+jhas "and the stylesheet as a stylesheet"    "$r" "'text/css' in d['css_type']"
+jhas "a dry send answers through the API"    "$r" "d['dry_code']==200 and d['dry_run'] is True"
+jhas "with the real argv in it"              "$r" "d['dry_argv_has_binary'] is True"
+jhas "a real send starts an agent"           "$r" "d['real_code']==200 and d['real_launched']==1"
+jhas "and the page can watch it finish"      "$r" "d['real_done'] is True and d['real_states']==['done']"
+jhas "the model it was given is recorded"    "$r" "d['real_model']=='gpt-6.2-astra'"
+jhas "the report comes back as text"         "$r" "d['report_code']==200 and 'all clear' in d['report_text']"
+jhas "a report that is not there is refused" "$r" "d['report_unknown']==400"
+jhas "so is stopping an agent that is not"   "$r" "d['stop_unknown']==400"
+jhas "a body that is not JSON is refused"    "$r" "d['bad_body']==400"
+jhas "and a send with no jobs in it"         "$r" "d['no_jobs']==400"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

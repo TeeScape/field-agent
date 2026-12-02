@@ -158,6 +158,44 @@ because a watch screen is not worth this project's first dependency. The layout 
 function from the agents on disk to a list of lines, which is how the suite asserts on a whole
 screen with no terminal involved; the terminal half gets a real pty.
 
+### In a browser
+
+`field-agent serve` puts the same thing on a local page, for when a terminal is not where you
+are looking.
+
+```bash
+field-agent serve --open
+# field-agent web on http://127.0.0.1:8787/?t=<token>
+```
+
+One table of agents with state, model, tokens, elapsed time and the same `DOING` column the
+terminal screen draws, a tab to send from with a dry run next to the send button, and the
+setup report. It polls; it holds no state of its own; every number on it is read off disk
+through `read_agent` at the moment it is asked for, so the page and the terminal cannot
+disagree about what is happening.
+
+**The security of it, since this is the only part of field-agent that opens a socket and what
+is on the other side of a socket can spend money.** Each of these is a test, not a claim:
+
+- It binds `127.0.0.1`. Not `0.0.0.0`, and there is no flag to make it one.
+- Loopback is not a boundary a browser respects: any page you have open can `POST` to
+  `http://127.0.0.1:8787/api/send`. So every call needs a token and it must arrive in a
+  **header** — a cross-site form post cannot set one, and the preflight that would ask
+  permission is answered `403`. The token in the query string is refused too, because that is
+  the form a hostile page could produce.
+- The token is made per run of the server, lives in memory, and is never written to disk. It
+  reaches the page once in the URL, and the page removes it from the address bar on its first
+  line of work so it is not in history, in a referrer, or on screen.
+- No `Access-Control-Allow-Origin` is ever sent, so another site cannot read an answer even if
+  it manages to make the request. An `Origin` header, if the browser sent one, must be ours.
+- Nothing takes a path from the request: three files are served by name from a dict, so there
+  is no traversal to get wrong.
+
+No CDN, no webfont fetch, no framework, no build step — the page's own `Content-Security-Policy`
+forbids every origin but itself. The design is the project default (DIS v1, Modern SaaS flat):
+hairline borders rather than shadows, solid `#007aff`, square-ish badges, underline tabs,
+tabular numerals so a column of token counts does not jitter on every poll.
+
 ## Three limits, stated rather than discovered
 
 - **Queued agents do not start by themselves.** Beyond `max_parallel` (default 3) they wait, and
@@ -352,7 +390,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-341 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+371 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a
@@ -381,6 +419,8 @@ turns two red.
 mcp/                field-agent-server.py, and runner.py which builds argv and reads state
 bin/field-agent     the CLI, a front end over the very same functions
 mcp/ui.py           the live screen, and the only part that owns a terminal
+mcp/web.py          the local HTTP server, and the only part that opens a socket
+web/                the page it serves: one html, one css, one js, no build step
 commands/send.md    the /field-agent:send command
 skills/field-agent/ when to send an agent, and when not to
 tests/              the suite, and the free codex it runs against

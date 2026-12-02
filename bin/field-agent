@@ -380,6 +380,13 @@ def cmd_ui(fa, args):
         return 0
 
 
+def cmd_serve(fa, args):
+    """The browser front end. Its own module for the same reason ui.py is:
+    this is the only part that opens a socket."""
+    import web
+    return web.serve(fa, port=args.port, open_browser=args.open)
+
+
 def cmd_runs(fa, args):
     positive(args.limit, "--limit")
     try:
@@ -613,6 +620,11 @@ def build_parser(version="?"):
     u.add_argument("--seconds", type=int, metavar="N",
                    help="leave on its own after N seconds (for scripts and tests)")
     u.set_defaults(fn=cmd_ui)
+
+    w = sub.add_parser("serve", help="the same screen in a browser, on 127.0.0.1")
+    w.add_argument("--port", type=int, default=8787)
+    w.add_argument("--open", action="store_true", help="open the page in your browser")
+    w.set_defaults(fn=cmd_serve)
 
     k = sub.add_parser("stop", help="signal the agents of a run that are still running")
     k.add_argument("run", nargs="?")
