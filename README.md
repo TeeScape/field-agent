@@ -175,9 +175,20 @@ stream, which reports its work as items; `read_events` keeps them, one entry per
 rather than one per event, because codex reports the same item started and then completed and a
 list showing both reads as the agent doing everything twice.
 
+**Type a brief and one agent goes out with it.** You do not have to name it: the name is taken
+from the brief itself (`Read README.md and summarise it` → `read-readme-summarise`), kept inside
+what a directory name allows, and made unique against the names the run already has. Text with
+no Latin letters in it at all — most of the languages in the world — still gets a name rather
+than a refusal, so it falls back to `ask`. Name it yourself with `send reviewer: ...` when you
+want to.
+
+A line that **starts with a slash** is a command, and an unknown one is an error: that is the
+difference between a typo in a command and a sentence, and it keeps a mistyped `/colect` from
+quietly becoming an agent.
+
 Only `send` and `followup` spend anything, and neither happens on one keystroke: both put a
-question in the stream with **Yes** and **Cancel**, and nothing is sent until you answer. A line
-that is not a command is not guessed at — it says so, and says that nothing was spent.
+question in the stream with **Yes** and **Cancel** — naming the agent it is about to create —
+and nothing is sent until you answer.
 
 The two charts are at the end of a run with more than one agent.
 
@@ -431,7 +442,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-442 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+451 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

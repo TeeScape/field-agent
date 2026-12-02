@@ -1,6 +1,6 @@
 {
   "name": "field-agent",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "displayName": "Field Agent",
   "description": "Send several Codex agents out on jobs at once and collect their reports. Each runs as its own `codex exec` process on the ChatGPT plan you already pay for - no API key, no per-call charge - with its own prompt, working directory and sandbox. Read-only by default, queued beyond the parallel limit, and honest about every allowance it spends.",
   "author": { "name": "Teerapol Kittikanjanaruk", "url": "https://github.com/TeeScape" },

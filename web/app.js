@@ -116,13 +116,46 @@ function nowLine(a) {
   return describeStep(steps[steps.length - 1]);
 }
 
+/* A name for an agent nobody named, taken from the brief itself.
+ *
+ * It has to satisfy runner.NAME_RE - lower case, starts alphanumeric, 32
+ * characters at most - because it becomes a directory. Text with no ASCII
+ * letters in it at all, which is most of the languages in the world, still
+ * has to produce a name, so there is a fallback rather than an empty string
+ * and a refusal.
+ */
+function autoName(prompt, taken) {
+  taken = taken || {};
+  var words = String(prompt || '').toLowerCase()
+    .replace(/[^a-z0-9\s-]+/g, ' ')
+    .split(/\s+/)
+    .filter(function (w) {
+      return w && w.length > 2 && !/^(the|and|for|that|this|with|from|into|please|can|you|what|how|why|are|its|our|all|any|but|not|out|get|say|tell|does|did|was|were|has|have|had)$/.test(w);
+    });
+  var base = words.slice(0, 3).join('-').replace(/^-+|-+$/g, '').slice(0, 28);
+  if (!/^[a-z0-9]/.test(base)) { base = 'ask'; }
+  var name = base;
+  var n = 2;
+  while (taken[name]) { name = base.slice(0, 26) + '-' + (n++); }
+  return name;
+}
+
 /* A typed line. Deliberately not a shell: the prompt is the rest of the line
  * verbatim, with no quoting rules to get wrong, because a prompt silently cut
- * at the first unescaped space is a wasted allowance. */
+ * at the first unescaped space is a wasted allowance.
+ *
+ * Anything that is not one of the verbs is a brief for a new agent, which is
+ * what a box you type into should do. A line that STARTS WITH A SLASH is a
+ * command and an unknown one is an error: that is the difference between a
+ * typo in a command and a sentence, and it keeps a mistyped `/colect` from
+ * quietly becoming an agent. Either way nothing is sent until the question in
+ * the stream is answered.
+ */
 function parseLine(line) {
   line = (line || '').trim();
   if (!line) { return { verb: null }; }
-  if (line.charAt(0) === '/') { line = line.slice(1); }
+  var slashed = line.charAt(0) === '/';
+  if (slashed) { line = line.slice(1); }
   var parts = line.split(/\s+/);
   var verb = parts[0].toLowerCase();
   var rest = line.slice(parts[0].length).trim();
@@ -154,9 +187,15 @@ function parseLine(line) {
     var want = rest.split(/\s+/)[0];
     return { verb: 'model', model: want === 'default' ? null : want };
   }
-  return { verb: null,
-           error: 'I do not have a command called "' + parts[0] + '". Type help to see what there is. ' +
-                  'Nothing was sent, and nothing was spent.' };
+  if (slashed) {
+    return { verb: null,
+             error: 'I do not have a command called "' + parts[0] + '". Type help to see what ' +
+                    'there is, or write the brief without a slash and I will send it as an agent. ' +
+                    'Nothing was sent, and nothing was spent.' };
+  }
+  // Not a command: a brief. The name is filled in by the caller, which is the
+  // only place that knows what names the run already has.
+  return { verb: 'send', name: null, prompt: line, auto: true };
 }
 
 /* ------------------------------------------------------------ pure: charts */
@@ -207,7 +246,8 @@ function timeline(agents, now) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { tokenBars: tokenBars, timeline: timeline, shortTokens: shortTokens,
-                     describeStep: describeStep, nowLine: nowLine, parseLine: parseLine };
+                     describeStep: describeStep, nowLine: nowLine, parseLine: parseLine,
+                     autoName: autoName };
 }
 
 /* ------------------------------------------------------------ the DOM */
@@ -660,11 +700,14 @@ function run(cmd, typed) {
     return;
   }
   if (cmd.verb === 'send') {
-    var job = { name: cmd.name, prompt: cmd.prompt };
+    var name = cmd.name || autoName(cmd.prompt, state.byName);
+    var job = { name: name, prompt: cmd.prompt };
     var payload = { jobs: [job] };
     if (state.model) { payload.model = state.model; }
     state.stream.push({ kind: 'confirm', what: 'send', payload: payload, yes: 'Yes, send it',
-                        text: 'Send ' + cmd.name + ' on ' + (state.model || "codex's default model") +
+                        text: (cmd.auto ? 'Send this as a new agent, called ' + name + ', on '
+                                        : 'Send ' + name + ' on ') +
+                              (state.model || "codex's default model") +
                               '? That spends one turn of your ChatGPT allowance, and a model your ' +
                               'plan does not cover fails the agent after it starts.' });
     render();

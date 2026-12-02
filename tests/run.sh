@@ -2052,6 +2052,12 @@ d.cmd_use = app.parseLine("use 20261202-000000-abcdef");
 d.cmd_empty = app.parseLine("   ");
 d.cmd_bare = app.parseLine("please read the readme for me");
 d.cmd_half = app.parseLine("send reviewer");
+d.cmd_slashbad = app.parseLine("/colect");
+d.auto_plain = app.autoName("Read README.md and summarise it", {});
+d.auto_long = app.autoName("investigate the authentication middleware thoroughly please", {});
+d.auto_thai = app.autoName("\u0e2d\u0e48\u0e32\u0e19\u0e44\u0e1f\u0e25\u0e4c\u0e17\u0e31\u0e49\u0e07\u0e2b\u0e21\u0e14", {});
+d.auto_punct = app.autoName("---- ....", {});
+d.auto_taken = app.autoName("read readme", {"read-readme": 1});
 console.log(JSON.stringify(d));')
   jhas "cat is reading a file"            "$r" "d['read0']=={'verb':'Reading','what':'README.md'}"
   jhas "so is head"                       "$r" "d['read1']['verb']=='Reading' and d['read1']['what']=='a.py'"
@@ -2084,11 +2090,20 @@ console.log(JSON.stringify(d));')
   jhas "and default means none"           "$r" "d['cmd_default']['model'] is None"
   jhas "use takes a run id"               "$r" "d['cmd_use']['run']=='20261202-000000-abcdef'"
   jhas "an empty line asks for nothing"   "$r" "d['cmd_empty']['verb'] is None and 'error' not in d['cmd_empty']"
-  jhas "prose is not a command"           "$r" "d['cmd_bare']['verb'] is None and 'please' in d['cmd_bare']['error']"
-  jhas "and it says nothing was spent"    "$r" "'nothing was spent' in d['cmd_bare']['error']"
+  jhas "prose is a brief, not an error"   "$r" "d['cmd_bare']['verb']=='send' and d['cmd_bare']['auto'] is True"
+  jhas "and it keeps the whole line"      "$r" "d['cmd_bare']['prompt']=='please read the readme for me'"
+  jhas "with no name, for the caller to fill" "$r" "d['cmd_bare']['name'] is None"
+  jhas "a slash means you meant a command" "$r" "d['cmd_slashbad']['verb'] is None and 'colect' in d['cmd_slashbad']['error']"
+  jhas "and that says nothing was spent"  "$r" "'nothing was spent' in d['cmd_slashbad']['error']"
+  jhas "a name comes out of the brief"    "$r" "d['auto_plain']=='read-readme-summarise'"
+  jhas "and is short enough for a directory" "$r" "len(d['auto_long'])<=32 and d['auto_long']=='investigate-authentication-m'"
+  jhas "text with no latin letters still names something" "$r" "d['auto_thai']=='ask'"
+  jhas "and so does a line of punctuation" "$r" "d['auto_punct']=='ask'"
+  jhas "a name already taken is not reused" "$r" "d['auto_taken']=='read-readme-2'"
+  jhas "every generated name fits NAME_RE" "$r" "all(__import__('re').match(r'^[a-z0-9][a-z0-9_-]{0,31}$', n) for n in [d['auto_plain'],d['auto_long'],d['auto_thai'],d['auto_punct'],d['auto_taken']])"
   jhas "send without a brief is refused"  "$r" "d['cmd_half']['verb'] is None and 'needs a name' in d['cmd_half']['error']"
 else
-  for _ in $(seq 1 34); do ok "the application words (skipped: no node)"; done
+  for _ in $(seq 1 43); do ok "the application words (skipped: no node)"; done
 fi
 
 echo "the steps reach the page"

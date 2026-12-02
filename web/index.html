@@ -35,9 +35,10 @@
 
     <div class="composer">
       <div class="inner">
-        <textarea id="box" rows="1" placeholder="send reviewer: read src/ and tell me what is wrong" autofocus></textarea>
+        <textarea id="box" rows="1" placeholder="Read src/ and tell me what is wrong - or: send reviewer: read src/ ..." autofocus></textarea>
         <div class="under">
-          <span class="hint" id="hint">Enter to send, Shift+Enter for a new line. <code>help</code> lists what you can type.</span>
+          <span class="hint" id="hint">Type a brief and one agent goes out with it. Name it yourself with
+            <code>send name: ...</code>, or type <code>help</code>. Nothing is sent until you confirm.</span>
           <span class="spacer"></span>
           <button class="act primary" id="go">Send</button>
         </div>
