@@ -1842,6 +1842,13 @@ out["stop_unknown"] = call("/api/stop", method="POST", token_value=token,
                            body=json.dumps({"run_id": sent["run_id"], "name": "ghost"}))[0]
 out["bad_body"] = call("/api/send", method="POST", token_value=token, body="not json")[0]
 out["no_jobs"] = call("/api/send", method="POST", token_value=token, body="{}")[0]
+# Two jobs with one name would be two agents in one directory. The page lets
+# this through on purpose rather than renaming what the user typed, so the
+# refusal has to come from here.
+code, raw, _ = call("/api/send", method="POST", token_value=token, body=json.dumps(
+    {"jobs": [{"name": "twin", "prompt": "a"}, {"name": "twin", "prompt": "b"}]}))
+out["same_name"] = code
+out["same_name_why"] = json.loads(raw).get("error", "")
 
 httpd.shutdown(); httpd.server_close()
 print(json.dumps(out))
@@ -1877,6 +1884,8 @@ jhas "a report that is not there is refused" "$r" "d['report_unknown']==400"
 jhas "so is stopping an agent that is not"   "$r" "d['stop_unknown']==400"
 jhas "a body that is not JSON is refused"    "$r" "d['bad_body']==400"
 jhas "and a send with no jobs in it"         "$r" "d['no_jobs']==400"
+jhas "and two agents of the same name"       "$r" "d['same_name']==400"
+jhas "saying which name it was"              "$r" "'twin' in d['same_name_why']"
 
 # The charts. Their geometry is arithmetic over what read_agent reports, kept
 # in two functions that take data and return numbers, so it can be checked
@@ -2039,8 +2048,17 @@ d.now_failed = app.nowLine({state: "failed", error: "the model is not supported"
 d.now_done = app.nowLine({state: "done"});
 d.now_fresh = app.nowLine({state: "running", steps: []});
 d.now_working = app.nowLine({state: "running", steps: [step("command_execution", "cat x.py")]});
-d.cmd_send = app.parseLine("send reviewer: read src/ and say what is wrong");
-d.cmd_send_nocolon = app.parseLine("send reviewer read src/ and say what is wrong");
+d.cmd_send = app.parseJobs("reviewer: read src/ and say what is wrong", {});
+d.cmd_send_nocolon = app.parseJobs("send reviewer read src/ and say what is wrong".slice(5), {});
+d.jobs_many = app.parseJobs("reviewer: read src/\ntests: read tests/\ndocs: read README", {});
+d.jobs_shared = app.parseJobs("a, b, c: read src/ and report", {});
+d.jobs_dedupe = app.parseJobs("a, a, b: once each", {});
+d.jobs_mixed = app.parseJobs("note: this line\nbut this one has no name", {});
+d.jobs_blankline = app.parseJobs("one: a\n\n   \ntwo: b", {});
+d.jobs_collide = app.parseJobs("read the readme\n", {"read-readme": 1});
+d.jobs_many_commas = app.parseJobs("a, b: look at src\nc: look at tests", {});
+d.jobs_twice = app.parseJobs("a: first\na: second", {});
+d.cmd_send_bare = app.parseLine("send");
 d.cmd_slash = app.parseLine("/help");
 d.cmd_follow = app.parseLine("followup reviewer: and now what");
 d.cmd_resume = app.parseLine("resume reviewer: and now what");
@@ -2051,7 +2069,7 @@ d.cmd_default = app.parseLine("model default");
 d.cmd_use = app.parseLine("use 20261202-000000-abcdef");
 d.cmd_empty = app.parseLine("   ");
 d.cmd_bare = app.parseLine("please read the readme for me");
-d.cmd_half = app.parseLine("send reviewer");
+d.cmd_half = app.parseLine("followup reviewer");
 d.cmd_slashbad = app.parseLine("/colect");
 d.auto_plain = app.autoName("Read README.md and summarise it", {});
 d.auto_long = app.autoName("investigate the authentication middleware thoroughly please", {});
@@ -2080,8 +2098,20 @@ console.log(JSON.stringify(d));')
   jhas "a finished one points at the answer" "$r" "d['now_done']['verb']=='Finished'"
   jhas "one with no steps yet is reading its brief" "$r" "d['now_fresh']['what']=='its brief'"
   jhas "and one at work says what work"   "$r" "d['now_working']['what']=='x.py'"
-  jhas "send takes a name and a brief"    "$r" "d['cmd_send']['name']=='reviewer' and d['cmd_send']['prompt']=='read src/ and say what is wrong'"
-  jhas "the colon is optional"            "$r" "d['cmd_send_nocolon']==d['cmd_send']"
+  jhas "send takes a name and a brief"    "$r" "d['cmd_send'][0]['name']=='reviewer' and d['cmd_send'][0]['prompt']=='read src/ and say what is wrong'"
+  jhas "without a colon it is one brief"  "$r" "len(d['cmd_send_nocolon'])==1 and d['cmd_send_nocolon'][0]['auto'] is True"
+  jhas "a line each is an agent each"     "$r" "[j['name'] for j in d['jobs_many']]==['reviewer','tests','docs']"
+  jhas "each with its own brief"          "$r" "d['jobs_many'][1]['prompt']=='read tests/'"
+  jhas "names on one line share the brief" "$r" "[j['name'] for j in d['jobs_shared']]==['a','b','c'] and len({j['prompt'] for j in d['jobs_shared']})==1"
+  jhas "a name said twice is sent once"   "$r" "[j['name'] for j in d['jobs_dedupe']]==['a','b']"
+  jhas "every line or none, never some"   "$r" "len(d['jobs_mixed'])==1 and d['jobs_mixed'][0]['auto'] is True"
+  jhas "and that one keeps the whole text" "$r" "'but this one' in d['jobs_mixed'][0]['prompt']"
+  jhas "blank lines are not agents"       "$r" "[j['name'] for j in d['jobs_blankline']]==['one','two']"
+  jhas "a generated name avoids the run's" "$r" "d['jobs_collide'][0]['name']=='read-readme-2'"
+  jhas "commas work on a line of several too" "$r" "[j['name'] for j in d['jobs_many_commas']]==['a','b','c']"
+  jhas "and those two share their brief"   "$r" "d['jobs_many_commas'][0]['prompt']==d['jobs_many_commas'][1]['prompt']=='look at src'"
+  jhas "a name typed twice is left to the server" "$r" "[j['name'] for j in d['jobs_twice']]==['a','a']"
+  jhas "send with nothing after it asks for a brief" "$r" "d['cmd_send_bare']['verb'] is None and 'needs a brief' in d['cmd_send_bare']['error']"
   jhas "a slash in front is allowed"      "$r" "d['cmd_slash']['verb']=='help'"
   jhas "followup and resume are one verb" "$r" "d['cmd_follow']==d['cmd_resume'] and d['cmd_follow']['verb']=='followup'"
   jhas "stop with no name means all"      "$r" "d['cmd_stop_all']['name'] is None"
@@ -2090,9 +2120,8 @@ console.log(JSON.stringify(d));')
   jhas "and default means none"           "$r" "d['cmd_default']['model'] is None"
   jhas "use takes a run id"               "$r" "d['cmd_use']['run']=='20261202-000000-abcdef'"
   jhas "an empty line asks for nothing"   "$r" "d['cmd_empty']['verb'] is None and 'error' not in d['cmd_empty']"
-  jhas "prose is a brief, not an error"   "$r" "d['cmd_bare']['verb']=='send' and d['cmd_bare']['auto'] is True"
-  jhas "and it keeps the whole line"      "$r" "d['cmd_bare']['prompt']=='please read the readme for me'"
-  jhas "with no name, for the caller to fill" "$r" "d['cmd_bare']['name'] is None"
+  jhas "prose is a brief, not an error"   "$r" "d['cmd_bare']['verb']=='send'"
+  jhas "and it keeps the whole line"      "$r" "d['cmd_bare']['rest']=='please read the readme for me'"
   jhas "a slash means you meant a command" "$r" "d['cmd_slashbad']['verb'] is None and 'colect' in d['cmd_slashbad']['error']"
   jhas "and that says nothing was spent"  "$r" "'nothing was spent' in d['cmd_slashbad']['error']"
   jhas "a name comes out of the brief"    "$r" "d['auto_plain']=='read-readme-summarise'"
@@ -2101,9 +2130,9 @@ console.log(JSON.stringify(d));')
   jhas "and so does a line of punctuation" "$r" "d['auto_punct']=='ask'"
   jhas "a name already taken is not reused" "$r" "d['auto_taken']=='read-readme-2'"
   jhas "every generated name fits NAME_RE" "$r" "all(__import__('re').match(r'^[a-z0-9][a-z0-9_-]{0,31}$', n) for n in [d['auto_plain'],d['auto_long'],d['auto_thai'],d['auto_punct'],d['auto_taken']])"
-  jhas "send without a brief is refused"  "$r" "d['cmd_half']['verb'] is None and 'needs a name' in d['cmd_half']['error']"
+  jhas "followup without one is refused"  "$r" "d['cmd_half']['verb'] is None and 'needs a name' in d['cmd_half']['error']"
 else
-  for _ in $(seq 1 43); do ok "the application words (skipped: no node)"; done
+  for _ in $(seq 1 54); do ok "the application words (skipped: no node)"; done
 fi
 
 echo "the steps reach the page"

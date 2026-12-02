@@ -182,6 +182,23 @@ no Latin letters in it at all — most of the languages in the world — still g
 than a refusal, so it falls back to `ask`. Name it yourself with `send reviewer: ...` when you
 want to.
 
+**Several at once, from one box.** A line each sends an agent each, and names on one line send
+the same brief to all of them — which is the independent-reads case, three models that did not
+write the code looking at it separately:
+
+```
+runner: read mcp/runner.py and say what MAX_STEPS is for
+web:    read mcp/web.py and say which interface it binds
+tests:  read tests/run.sh and say roughly how many checks are in it
+
+a, b, c: read src/auth.py and tell me what is wrong with it
+```
+
+It is every line or none: a block where only some lines look like a name and a colon is one
+brief that happens to contain a colon, because guessing which is which would spend an allowance
+on the wrong thing. The question that follows says how many agents and how many turns — "that
+spends one turn" in front of six agents would be a lie by template.
+
 A line that **starts with a slash** is a command, and an unknown one is an error: that is the
 difference between a typo in a command and a sentence, and it keeps a mistyped `/colect` from
 quietly becoming an agent.
@@ -442,7 +459,7 @@ spend one cheap agent on it.
 ./tests/run.sh
 ```
 
-451 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
+464 checks, no network, no model, **no quota**: every agent in them is `tests/fake-codex`, which
 emits the same event stream real codex does and refuses to run if its stdin is not `/dev/null`.
 The fake is a CLI, not a yes-man: it refuses an unknown subcommand or flag with exit 2 the way
 clap does, answers `--version`, and records the thread id a resume was given — before that, a

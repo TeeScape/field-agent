@@ -37,8 +37,10 @@
       <div class="inner">
         <textarea id="box" rows="1" placeholder="Read src/ and tell me what is wrong - or: send reviewer: read src/ ..." autofocus></textarea>
         <div class="under">
-          <span class="hint" id="hint">Type a brief and one agent goes out with it. Name it yourself with
-            <code>send name: ...</code>, or type <code>help</code>. Nothing is sent until you confirm.</span>
+          <span class="hint" id="hint">Type a brief and one agent goes out with it. A line each
+            (<code>name: brief</code>) sends one each; <code>a, b: brief</code> sends the same brief to
+            several. Shift+Enter for a new line, <code>help</code> for the rest. Nothing is sent until
+            you confirm.</span>
           <span class="spacer"></span>
           <button class="act primary" id="go">Send</button>
         </div>

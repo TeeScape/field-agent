@@ -140,6 +140,70 @@ function autoName(prompt, taken) {
   return name;
 }
 
+var NAME_COLON = /^\s*([a-z0-9][a-z0-9_,\s-]{0,120}?)\s*:\s*(\S[\s\S]*)$/i;
+
+/* The jobs in one piece of typed text.
+ *
+ * Three shapes, and anything else is one agent with the whole text as its
+ * brief:
+ *
+ *   read src/ and say what is wrong        one agent, named from the brief
+ *   reviewer: read src/                    one agent, named
+ *   a, b, c: read src/                     three agents, one brief - the
+ *                                          independent-reads case
+ *   reviewer: read src/                    one agent per line, when EVERY
+ *   tests: read tests/                     line is of that shape
+ *
+ * Every line or none: a block where only some lines look like a name and a
+ * colon is a brief that happens to contain a colon, and guessing which is
+ * which would spend an allowance on the wrong thing.
+ */
+function parseJobs(text, taken) {
+  taken = Object.assign({}, taken || {});
+  var lines = String(text || '').split(/\n/).filter(function (l) { return l.trim(); });
+  var jobs = [];
+
+  function add(name, prompt, auto) {
+    var chosen = name || autoName(prompt, taken);
+    // Only ever reached by a generated name today, because every shape that
+    // produces more than one job names them all. It is here so that a shape
+    // that does not, later, cannot quietly produce two agents called the
+    // same thing - and the suite cannot reach it, which is why this says so
+    // rather than pretending otherwise.
+    taken[chosen] = true;
+    jobs.push({ name: chosen, prompt: prompt, auto: auto });
+  }
+
+  if (lines.length > 1 && lines.every(function (l) { return NAME_COLON.test(l); })) {
+    lines.forEach(function (l) {
+      var m = NAME_COLON.exec(l);
+      names(m[1]).forEach(function (n) { add(n, m[2].trim(), false); });
+    });
+    return jobs;
+  }
+  var whole = String(text || '').trim();
+  var one = lines.length === 1 ? NAME_COLON.exec(whole) : null;
+  if (one && names(one[1]).length) {
+    names(one[1]).forEach(function (n) { add(n, one[2].trim(), false); });
+    return jobs;
+  }
+  add(null, whole, true);
+  return jobs;
+}
+
+/* "a, b, c" -> three names; anything that is not a name at all -> none, so
+ * the caller falls back to treating the line as prose. */
+function names(blob) {
+  var out = String(blob).split(',').map(function (n) { return n.trim().toLowerCase(); })
+                        .filter(function (n) { return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(n); });
+  var seen = {};
+  return out.filter(function (n) {
+    if (seen[n]) { return false; }
+    seen[n] = true;
+    return true;
+  });
+}
+
 /* A typed line. Deliberately not a shell: the prompt is the rest of the line
  * verbatim, with no quoting rules to get wrong, because a prompt silently cut
  * at the first unescaped space is a wasted allowance.
@@ -152,7 +216,8 @@ function autoName(prompt, taken) {
  * the stream is answered.
  */
 function parseLine(line) {
-  line = (line || '').trim();
+  var raw = String(line === null || line === undefined ? '' : line);
+  line = raw.trim();
   if (!line) { return { verb: null }; }
   var slashed = line.charAt(0) === '/';
   if (slashed) { line = line.slice(1); }
@@ -164,14 +229,22 @@ function parseLine(line) {
   verb = alias[verb] || verb;
 
   if (verb === 'help' || verb === 'collect' || verb === 'runs') { return { verb: verb }; }
-  if (verb === 'send' || verb === 'followup') {
+  if (verb === 'followup') {
     var m = /^([^\s:]+)\s*:?\s*([\s\S]*)$/.exec(rest);
     if (!m || !m[1] || !m[2].trim()) {
       return { verb: null,
-               error: verb + ' needs a name and then the brief, like  ' + verb +
-                      ' reviewer: read src/ and tell me what is wrong' };
+               error: 'followup needs a name and then what to ask, like  followup reviewer: ' +
+                      'now say which to fix first' };
     }
-    return { verb: verb, name: m[1], prompt: m[2].trim() };
+    return { verb: 'followup', name: m[1], prompt: m[2].trim() };
+  }
+  if (verb === 'send') {
+    if (!rest.trim()) {
+      return { verb: null,
+               error: 'send needs a brief. Write one, or several lines of  name: brief  to send ' +
+                      'more than one agent at a time.' };
+    }
+    return { verb: 'send', rest: rest };
   }
   if (verb === 'stop') { return { verb: 'stop', name: rest.split(/\s+/)[0] || null }; }
   if (verb === 'report') {
@@ -193,9 +266,9 @@ function parseLine(line) {
                     'there is, or write the brief without a slash and I will send it as an agent. ' +
                     'Nothing was sent, and nothing was spent.' };
   }
-  // Not a command: a brief. The name is filled in by the caller, which is the
-  // only place that knows what names the run already has.
-  return { verb: 'send', name: null, prompt: line, auto: true };
+  // Not a command: a brief, or several. The caller turns it into jobs,
+  // because it is the only place that knows what names the run already has.
+  return { verb: 'send', rest: raw };
 }
 
 /* ------------------------------------------------------------ pure: charts */
@@ -247,7 +320,7 @@ function timeline(agents, now) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { tokenBars: tokenBars, timeline: timeline, shortTokens: shortTokens,
                      describeStep: describeStep, nowLine: nowLine, parseLine: parseLine,
-                     autoName: autoName };
+                     autoName: autoName, parseJobs: parseJobs };
 }
 
 /* ------------------------------------------------------------ the DOM */
@@ -641,7 +714,8 @@ function confirmYes(entry) {
         state.run = res.run_id;
         state.stream.push({ kind: 'run', run: res.run_id,
                             names: payload.jobs.map(function (j) { return j.name; }) });
-        say('sent ' + payload.jobs[0].name + ' on run ' + res.run_id +
+        say('sent ' + payload.jobs.map(function (j) { return j.name; }).join(', ') +
+            ' on run ' + res.run_id +
             (res.queued ? ' (' + res.queued + ' queued behind it)' : ''));
         if (!res.launched) { say('nothing started; the run directory is ' + res.run_dir, true); }
         poll();
@@ -665,7 +739,11 @@ function confirmNo(entry) {
 }
 
 var HELP = [
-  'send NAME: the brief      start one agent (it asks you first)',
+  'just type a brief         one agent goes out with it, named from the brief',
+  'name: brief               name it yourself',
+  'a, b, c: brief            the same brief to three agents, independently',
+  'one per line              a line each, and one agent each',
+  'send ...                  all of the above, said out loud',
   'followup NAME: ask this   one more turn on an agent that finished (asks first)',
   'stop [NAME]               signal what is still running',
   'collect                   look again now, and start anything queued',
@@ -700,16 +778,20 @@ function run(cmd, typed) {
     return;
   }
   if (cmd.verb === 'send') {
-    var name = cmd.name || autoName(cmd.prompt, state.byName);
-    var job = { name: name, prompt: cmd.prompt };
-    var payload = { jobs: [job] };
+    var jobs = parseJobs(cmd.rest, state.byName);
+    if (!jobs.length) { say('there is nothing to send', true); return; }
+    var payload = { jobs: jobs.map(function (j) { return { name: j.name, prompt: j.prompt }; }) };
     if (state.model) { payload.model = state.model; }
-    state.stream.push({ kind: 'confirm', what: 'send', payload: payload, yes: 'Yes, send it',
-                        text: (cmd.auto ? 'Send this as a new agent, called ' + name + ', on '
-                                        : 'Send ' + name + ' on ') +
-                              (state.model || "codex's default model") +
-                              '? That spends one turn of your ChatGPT allowance, and a model your ' +
-                              'plan does not cover fails the agent after it starts.' });
+    var who = jobs.map(function (j) { return j.name; }).join(', ');
+    // The cost is per agent, so the question has to say how many. "That
+    // spends one turn" in front of six agents would be a lie by template.
+    var cost = jobs.length === 1 ? 'one turn' : jobs.length + ' turns';
+    state.stream.push({ kind: 'confirm', what: 'send', payload: payload, yes: 'Yes, send ' +
+                          (jobs.length === 1 ? 'it' : 'them'),
+                        text: 'Send ' + (jobs.length === 1 ? 'one agent' : jobs.length + ' agents') +
+                              ' (' + who + ') on ' + (state.model || "codex's default model") +
+                              '? That spends ' + cost + ' of your ChatGPT allowance, and a model ' +
+                              'your plan does not cover fails the agent after it starts.' });
     render();
     return;
   }
